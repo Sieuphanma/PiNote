@@ -1,4 +1,72 @@
-import type { Stroke, StrokePoint } from '../types/note';
+import type { Stroke, StrokePoint, ToolType } from '../types/note';
+import { renderSmoothInkFill } from './inkEngine';
+
+export interface LaserPoint {
+  x: number;
+  y: number;
+  time: number;
+  strokeId: number;
+}
+
+export function isShapeToolType(tool: ToolType | Stroke['tool']): boolean {
+  return (
+    tool === 'line' ||
+    tool === 'dashed-line' ||
+    tool === 'arrow' ||
+    tool === 'rect' ||
+    tool === 'ellipse' ||
+    tool === 'triangle' ||
+    tool === 'axes2d'
+  );
+}
+
+export function isDrawableBoardTool(tool: ToolType): boolean {
+  return tool !== 'hand' && tool !== 'lasso' && tool !== 'text';
+}
+
+export function renderLaserTrail(
+  ctx: CanvasRenderingContext2D,
+  points: LaserPoint[],
+  now = performance.now(),
+  lifetime = 1500
+): LaserPoint[] {
+  const alive = points.filter((p) => now - p.time < lifetime);
+  if (alive.length <= 1) return alive;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (let i = 1; i < alive.length; i++) {
+    const prev = alive[i - 1];
+    const curr = alive[i];
+    if (prev.strokeId !== curr.strokeId) continue;
+    const alpha = Math.max(0, 1 - (now - curr.time) / lifetime);
+    ctx.strokeStyle = `rgba(239, 68, 68, ${alpha * 0.45})`;
+    ctx.lineWidth = 14 * alpha + 3;
+    ctx.beginPath();
+    ctx.moveTo(prev.x, prev.y);
+    ctx.lineTo(curr.x, curr.y);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.95})`;
+    ctx.lineWidth = 4 * alpha + 1;
+    ctx.beginPath();
+    ctx.moveTo(prev.x, prev.y);
+    ctx.lineTo(curr.x, curr.y);
+    ctx.stroke();
+  }
+  const head = alive[alive.length - 1];
+  const headAlpha = Math.max(0, 1 - (now - head.time) / lifetime);
+  ctx.fillStyle = `rgba(239, 68, 68, ${headAlpha})`;
+  ctx.beginPath();
+  ctx.arc(head.x, head.y, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = `rgba(255, 255, 255, ${headAlpha})`;
+  ctx.beginPath();
+  ctx.arc(head.x, head.y, 3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  return alive;
+}
 
 /**
  * High-performance smooth stroke & 2D geometry renderer.
@@ -31,11 +99,23 @@ export function renderStroke(
 
   switch (stroke.tool) {
     case 'pen': {
-      renderPressurePen(ctx, pts, stroke.color, stroke.size);
+      renderSmoothInkFill(ctx, pts, stroke.color, stroke.size, {
+        variableWidth: true,
+        startTaper: true,
+        endTaper: true,
+      });
       break;
     }
 
-    case 'fineliner':
+    case 'fineliner': {
+      renderSmoothInkFill(ctx, pts, stroke.color, stroke.size, {
+        variableWidth: false,
+        startTaper: true,
+        endTaper: true,
+      });
+      break;
+    }
+
     case 'highlighter': {
       ctx.strokeStyle = stroke.color;
       ctx.lineWidth = stroke.size;
@@ -183,47 +263,6 @@ export function renderStroke(
   }
 
   ctx.restore();
-}
-
-function renderPressurePen(
-  ctx: CanvasRenderingContext2D,
-  pts: StrokePoint[],
-  color: string,
-  baseSize: number
-): void {
-  ctx.fillStyle = color;
-  ctx.strokeStyle = color;
-
-  if (pts.length === 1) {
-    const r = Math.max(0.7, (baseSize * (0.5 + pts[0].p * 0.65)) / 2);
-    ctx.beginPath();
-    ctx.arc(pts[0].x, pts[0].y, r, 0, Math.PI * 2);
-    ctx.fill();
-    return;
-  }
-
-  // Smooth variable-width stroke segments
-  let prevMidX = pts[0].x;
-  let prevMidY = pts[0].y;
-  for (let i = 1; i < pts.length; i++) {
-    const p0 = pts[i - 1];
-    const p1 = pts[i];
-    const midX = (p0.x + p1.x) / 2;
-    const midY = (p0.y + p1.y) / 2;
-    const pressure = Math.max(0.18, Math.min(1.25, (p0.p + p1.p) / 2));
-    ctx.lineWidth = Math.max(0.9, baseSize * (0.48 + pressure * 0.72));
-    ctx.beginPath();
-    ctx.moveTo(prevMidX, prevMidY);
-    ctx.quadraticCurveTo(p0.x, p0.y, midX, midY);
-    ctx.stroke();
-    prevMidX = midX;
-    prevMidY = midY;
-  }
-  const last = pts[pts.length - 1];
-  ctx.beginPath();
-  ctx.moveTo(prevMidX, prevMidY);
-  ctx.lineTo(last.x, last.y);
-  ctx.stroke();
 }
 
 function renderChalkStroke(

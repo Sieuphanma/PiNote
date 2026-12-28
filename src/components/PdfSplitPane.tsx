@@ -10,16 +10,31 @@ import {
   FileText,
   FileUp,
   Layers,
+  PenTool,
+  Trash2,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import type { Stroke, ToolType } from '../types/note';
+import { isDrawableBoardTool, renderStroke } from '../utils/strokeRenderer';
+import { DocPageInkCanvas } from './DocPageInkCanvas';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 interface PdfSplitPaneProps {
   pdfBuffer: ArrayBuffer | null;
   pdfName: string;
+  tool: ToolType;
+  color: string;
+  size: number;
+  palmRejection: boolean;
+  pressureSensitivity: boolean;
+  docStrokes: Record<number, Stroke[]>;
+  onChangeDocStrokes: (pageNumber: number, strokes: Stroke[], commitHistory?: boolean) => void;
+  onSelectTool?: (tool: ToolType) => void;
+  onUndo: () => void;
+  onRedo: () => void;
   onUploadPdf: (file: File) => void;
   onCropToBoard: (dataUrl: string, width: number, height: number, caption: string) => void;
   onUsePageAsBackground: (dataUrl: string) => void;
@@ -30,10 +45,21 @@ interface PdfPageItemProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   pageNumber: number;
   scale: number;
+  defaultBaseSize: { width: number; height: number };
   defaultSize: { width: number; height: number };
-  cropMode: boolean;
+  docMode: 'draw' | 'crop';
+  spaceDown: boolean;
+  tool: ToolType;
+  color: string;
+  size: number;
+  palmRejection: boolean;
+  pressureSensitivity: boolean;
+  strokes: Stroke[];
   capturing: boolean;
   scrollRoot: HTMLDivElement | null;
+  onChangeStrokes: (pageNumber: number, strokes: Stroke[], commitHistory?: boolean) => void;
+  onUndo: () => void;
+  onRedo: () => void;
   onCropComplete: (dataUrl: string, width: number, height: number, pageNumber: number) => void;
   registerPageEl: (pageNumber: number, el: HTMLDivElement | null) => void;
   registerCanvasEl: (pageNumber: number, el: HTMLCanvasElement | null) => void;
@@ -44,20 +70,37 @@ const PdfPageItem: React.FC<PdfPageItemProps> = React.memo(
     pdfDoc,
     pageNumber,
     scale,
+    defaultBaseSize,
     defaultSize,
-    cropMode,
+    docMode,
+    spaceDown,
+    tool,
+    color,
+    size,
+    palmRejection,
+    pressureSensitivity,
+    strokes,
     capturing,
     scrollRoot,
+    onChangeStrokes,
+    onUndo,
+    onRedo,
     onCropComplete,
     registerPageEl,
     registerCanvasEl,
   }) => {
+    const cropMode = docMode === 'crop';
     const wrapRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const [inView, setInView] = useState(pageNumber <= 3);
+    const [logicalSize, setLogicalSize] = useState(defaultBaseSize);
     const [pageSize, setPageSize] = useState(defaultSize);
     const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
     const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+
+    useEffect(() => {
+      setLogicalSize(defaultBaseSize);
+    }, [defaultBaseSize.width, defaultBaseSize.height]);
 
     // Sync default size when scale changes before this page has rendered
     useEffect(() => {
@@ -108,10 +151,16 @@ const PdfPageItem: React.FC<PdfPageItemProps> = React.memo(
       pdfDoc.getPage(pageNumber).then((page) => {
         if (cancelled) return;
         const dpr = 2;
+        const baseVp = page.getViewport({ scale: 1 });
         const viewport = page.getViewport({ scale });
         const hiViewport = page.getViewport({ scale: scale * dpr });
         const cssW = Math.round(viewport.width);
         const cssH = Math.round(viewport.height);
+        setLogicalSize((prev) =>
+          prev.width === baseVp.width && prev.height === baseVp.height
+            ? prev
+            : { width: baseVp.width, height: baseVp.height }
+        );
         setPageSize((prev) => (prev.width === cssW && prev.height === cssH ? prev : { width: cssW, height: cssH }));
 
         canvas.width = Math.round(hiViewport.width);
@@ -135,7 +184,7 @@ const PdfPageItem: React.FC<PdfPageItemProps> = React.memo(
     }, [inView, pdfDoc, pageNumber, scale]);
 
     const handlePointerDown = (e: React.PointerEvent) => {
-      if (!cropMode || capturing) return;
+      if (!cropMode || capturing || spaceDown || tool === 'hand' || e.button === 1) return;
       const canvas = canvasRef.current;
       if (!canvas || canvas.width === 0) return;
       const rect = canvas.getBoundingClientRect();
@@ -197,6 +246,8 @@ const PdfPageItem: React.FC<PdfPageItemProps> = React.memo(
       onCropComplete(dataUrl, targetW, targetH, pageNumber);
     };
 
+    const inkInteractive = docMode === 'draw' && isDrawableBoardTool(tool) && !spaceDown;
+
     return (
       <div
         ref={wrapRef}
@@ -211,6 +262,25 @@ const PdfPageItem: React.FC<PdfPageItemProps> = React.memo(
           ref={canvasRef}
           className="pdf-canvas"
           style={{ width: pageSize.width, height: pageSize.height }}
+        />
+        <DocPageInkCanvas
+          pageNumber={pageNumber}
+          logicalWidth={logicalSize.width}
+          logicalHeight={logicalSize.height}
+          cssWidth={pageSize.width}
+          cssHeight={pageSize.height}
+          renderScale={scale}
+          inView={inView}
+          interactive={inkInteractive}
+          strokes={strokes}
+          tool={tool}
+          color={color}
+          size={size}
+          palmRejection={palmRejection}
+          pressureSensitivity={pressureSensitivity}
+          onChangeStrokes={onChangeStrokes}
+          onUndo={onUndo}
+          onRedo={onRedo}
         />
         <span className="pdf-page-badge">Trang {pageNumber}</span>
         {cropRect && (
@@ -233,6 +303,16 @@ PdfPageItem.displayName = 'PdfPageItem';
 export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
   pdfBuffer,
   pdfName,
+  tool,
+  color,
+  size,
+  palmRejection,
+  pressureSensitivity,
+  docStrokes,
+  onChangeDocStrokes,
+  onSelectTool,
+  onUndo,
+  onRedo,
   onUploadPdf,
   onCropToBoard,
   onUsePageAsBackground,
@@ -243,6 +323,7 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const docxHostRef = useRef<HTMLDivElement>(null);
   const docxWrapRef = useRef<HTMLDivElement>(null);
+  const docxScaleInnerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
@@ -260,15 +341,84 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
   const [pageInput, setPageInput] = useState('1');
   const [inputFocused, setInputFocused] = useState(false);
   const [scale, setScale] = useState(1.0);
-  const [cropMode, setCropMode] = useState(true);
+  const [docMode, setDocMode] = useState<'draw' | 'crop'>('draw');
+  const cropMode = docMode === 'crop';
+  const [spaceDown, setSpaceDown] = useState(false);
   const [loading, setLoading] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [docxStats, setDocxStats] = useState<DocxRenderStats | null>(null);
+  const [docxSections, setDocxSections] = useState<
+    { pageNumber: number; left: number; top: number; width: number; height: number }[]
+  >([]);
+  const [docxNaturalSize, setDocxNaturalSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
 
   // Word crop rectangle in CSS coordinates relative to docxHostRef
   const [docxCropRect, setDocxCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const docxDragStartRef = useRef<{ x: number; y: number } | null>(null);
+  const panScrollRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space') setSpaceDown(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpaceDown(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, []);
+
+  const measureDocxLayout = useCallback(() => {
+    const host = docxHostRef.current;
+    const inner = docxScaleInnerRef.current;
+    if (!host || !inner) return;
+
+    const innerRect = inner.getBoundingClientRect();
+    const actualScale = inner.offsetWidth > 0 ? innerRect.width / inner.offsetWidth : scale || 1;
+    const sections = Array.from(host.querySelectorAll('section.pinote-docx')) as HTMLElement[];
+
+    if (sections.length > 0) {
+      const boxes = sections.map((sec, idx) => {
+        const r = sec.getBoundingClientRect();
+        return {
+          pageNumber: idx + 1,
+          left: Math.round((r.left - innerRect.left) / Math.max(0.05, actualScale)),
+          top: Math.round((r.top - innerRect.top) / Math.max(0.05, actualScale)),
+          width: Math.max(100, Math.round(sec.offsetWidth || r.width / Math.max(0.05, actualScale))),
+          height: Math.max(100, Math.round(sec.offsetHeight || r.height / Math.max(0.05, actualScale))),
+        };
+      });
+      setDocxSections(boxes);
+    } else if (host.offsetWidth > 0 && host.offsetHeight > 0) {
+      setDocxSections([
+        {
+          pageNumber: 1,
+          left: 0,
+          top: 0,
+          width: host.offsetWidth,
+          height: host.offsetHeight,
+        },
+      ]);
+    }
+
+    const natW = Math.max(host.scrollWidth, host.offsetWidth);
+    const natH = Math.max(host.scrollHeight, host.offsetHeight);
+    if (natW > 0 && natH > 0) {
+      setDocxNaturalSize((prev) =>
+        prev.width === natW && prev.height === natH ? prev : { width: natW, height: natH }
+      );
+    }
+  }, [scale]);
 
   // Keep pageInput synced when pageNum changes from scrolling or < / > buttons (unless user is typing!)
   useEffect(() => {
@@ -369,6 +519,8 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
     let cancelled = false;
     if (!pdfBuffer || !isDocx) {
       setDocxStats(null);
+      setDocxSections([]);
+      setDocxNaturalSize({ width: 0, height: 0 });
       return;
     }
 
@@ -378,6 +530,8 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
     setLoading(true);
     setError(null);
     setDocxStats(null);
+    setDocxSections([]);
+    setDocxNaturalSize({ width: 0, height: 0 });
     host.innerHTML = '';
 
     renderEnhancedDocx(pdfBuffer, host)
@@ -392,6 +546,12 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
         if (bodyScrollRef.current) {
           bodyScrollRef.current.scrollTop = 0;
         }
+        requestAnimationFrame(() => {
+          if (!cancelled) measureDocxLayout();
+        });
+        document.fonts?.ready.then(() => {
+          if (!cancelled) measureDocxLayout();
+        });
       })
       .catch((err) => {
         if (!cancelled) {
@@ -404,6 +564,17 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
       cancelled = true;
     };
   }, [pdfBuffer, isDocx]);
+
+  // Keep Word page overlay boxes aligned if document fonts or container widths resize
+  useEffect(() => {
+    if (!isDocx || !pdfBuffer || loading) return;
+    const host = docxHostRef.current;
+    if (!host) return;
+    measureDocxLayout();
+    const ro = new ResizeObserver(() => measureDocxLayout());
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, [isDocx, loading, measureDocxLayout, pdfBuffer, scale]);
 
   // 2. Scroll-spy: auto-update current page indicator while scrolling smoothly through PDF or Word!
   const handleBodyScroll = useCallback(() => {
@@ -504,7 +675,7 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
 
   // Word (.docx) crop handlers
   const handleDocxPointerDown = (e: React.PointerEvent) => {
-    if (!cropMode || capturing) return;
+    if (!cropMode || capturing || spaceDown || tool === 'hand' || e.button === 1) return;
     const host = docxHostRef.current;
     if (!host) return;
     const rect = host.getBoundingClientRect();
@@ -582,23 +753,41 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
     }
   };
 
-  // Send currently visible page as whiteboard background
+  // Send currently visible page (including any annotations drawn on it) as whiteboard background
   const handleSendFullPage = async () => {
+    const pageStrokes = docStrokes[pageNum] ?? [];
+    const compositeStrokesOnCanvas = (canvas: HTMLCanvasElement, logicalW: number, logicalH: number) => {
+      if (pageStrokes.length === 0 || logicalW <= 0 || logicalH <= 0) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.save();
+      ctx.setTransform(canvas.width / logicalW, 0, 0, canvas.height / logicalH, 0, 0);
+      for (const s of pageStrokes) renderStroke(ctx, s, false);
+      ctx.restore();
+    };
+
     if (!isDocx) {
       const existingCanvas = pdfCanvasElsRef.current.get(pageNum);
       if (existingCanvas && existingCanvas.width > 0) {
-        onUsePageAsBackground(existingCanvas.toDataURL('image/jpeg', 0.92));
+        const tmp = document.createElement('canvas');
+        tmp.width = existingCanvas.width;
+        tmp.height = existingCanvas.height;
+        tmp.getContext('2d')!.drawImage(existingCanvas, 0, 0);
+        compositeStrokesOnCanvas(tmp, existingCanvas.clientWidth / Math.max(0.05, scale) || basePdfPageSize.width, existingCanvas.clientHeight / Math.max(0.05, scale) || basePdfPageSize.height);
+        onUsePageAsBackground(tmp.toDataURL('image/jpeg', 0.92));
         return;
       }
       if (!pdfDoc) return;
       setCapturing(true);
       try {
         const page = await pdfDoc.getPage(pageNum);
+        const vp1 = page.getViewport({ scale: 1 });
         const vp = page.getViewport({ scale: 2 });
         const tmp = document.createElement('canvas');
         tmp.width = Math.round(vp.width);
         tmp.height = Math.round(vp.height);
         await page.render({ canvasContext: tmp.getContext('2d')!, viewport: vp }).promise;
+        compositeStrokesOnCanvas(tmp, vp1.width, vp1.height);
         onUsePageAsBackground(tmp.toDataURL('image/jpeg', 0.92));
       } finally {
         setCapturing(false);
@@ -610,6 +799,7 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
     if (!host) return;
     const sections = host.querySelectorAll('section.pinote-docx');
     const targetSec = (sections[pageNum - 1] as HTMLElement | undefined) ?? host;
+    const secBox = docxSections.find((s) => s.pageNumber === pageNum);
     setCapturing(true);
     try {
       await document.fonts?.ready;
@@ -627,6 +817,11 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
           }
         },
       });
+      compositeStrokesOnCanvas(
+        captured,
+        secBox?.width || targetSec.offsetWidth || captured.width / 2,
+        secBox?.height || targetSec.offsetHeight || captured.height / 2
+      );
       onUsePageAsBackground(captured.toDataURL('image/jpeg', 0.92));
     } catch (err) {
       setError(`Không thể chuyển trang Word làm nền: ${(err as Error)?.message || ''}`);
@@ -634,6 +829,32 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
       setCapturing(false);
     }
   };
+
+  const handleBodyPointerDown = (e: React.PointerEvent) => {
+    const isHandPan = spaceDown || tool === 'hand' || e.button === 1;
+    if (!isHandPan || !bodyScrollRef.current) return;
+    if ((e.target as HTMLElement).closest('button, input')) return;
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    panScrollRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: bodyScrollRef.current.scrollLeft,
+      scrollTop: bodyScrollRef.current.scrollTop,
+    };
+  };
+
+  const handleBodyPointerMove = (e: React.PointerEvent) => {
+    if (!panScrollRef.current || !bodyScrollRef.current) return;
+    bodyScrollRef.current.scrollLeft = panScrollRef.current.scrollLeft - (e.clientX - panScrollRef.current.startX);
+    bodyScrollRef.current.scrollTop = panScrollRef.current.scrollTop - (e.clientY - panScrollRef.current.startY);
+  };
+
+  const handleBodyPointerUp = () => {
+    panScrollRef.current = null;
+  };
+
+  const currentDocPageStrokes = docStrokes[pageNum] ?? [];
 
   const scaledDefaultPdfSize = React.useMemo(
     () => ({
@@ -735,8 +956,22 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
           <div className="pdf-tools">
             <button
               type="button"
+              className={`btn-xs ${docMode === 'draw' ? 'active' : ''}`}
+              onClick={() => {
+                setDocMode('draw');
+                if (!isDrawableBoardTool(tool)) {
+                  onSelectTool?.('pen');
+                }
+              }}
+              title="Viết, đánh dấu, tẩy trực tiếp lên đề PDF / Word"
+            >
+              <PenTool size={14} />
+              <span>Viết đề</span>
+            </button>
+            <button
+              type="button"
               className={`btn-xs ${cropMode ? 'active' : ''}`}
-              onClick={() => setCropMode((v) => !v)}
+              onClick={() => setDocMode('crop')}
               title="Khoanh vùng cắt câu hỏi dán thẳng sang bảng viết"
             >
               <Crop size={14} />
@@ -752,6 +987,16 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
               <Layers size={14} />
               <span>Làm nền</span>
             </button>
+            {currentDocPageStrokes.length > 0 && (
+              <button
+                type="button"
+                className="icon-btn-sm danger"
+                onClick={() => onChangeDocStrokes(pageNum, [], true)}
+                title={`Xóa sạch nét đã viết trên trang ${pageNum}`}
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn-sm"
@@ -772,7 +1017,15 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
         </div>
       )}
 
-      <div ref={bodyScrollRef} className="pdf-body" onScroll={handleBodyScroll}>
+      <div
+        ref={bodyScrollRef}
+        className={`pdf-body ${spaceDown || tool === 'hand' ? 'cursor-grab' : ''}`}
+        onScroll={handleBodyScroll}
+        onPointerDown={handleBodyPointerDown}
+        onPointerMove={handleBodyPointerMove}
+        onPointerUp={handleBodyPointerUp}
+        onPointerCancel={handleBodyPointerUp}
+      >
         {!pdfBuffer ? (
           <div className="pdf-empty">
             <FileText size={42} strokeWidth={1.5} />
@@ -801,10 +1054,21 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
                   pdfDoc={pdfDoc}
                   pageNumber={pNum}
                   scale={scale}
+                  defaultBaseSize={basePdfPageSize}
                   defaultSize={scaledDefaultPdfSize}
-                  cropMode={cropMode}
+                  docMode={docMode}
+                  spaceDown={spaceDown}
+                  tool={tool}
+                  color={color}
+                  size={size}
+                  palmRejection={palmRejection}
+                  pressureSensitivity={pressureSensitivity}
+                  strokes={docStrokes[pNum] ?? []}
                   capturing={capturing}
                   scrollRoot={bodyScrollRef.current}
+                  onChangeStrokes={onChangeDocStrokes}
+                  onUndo={onUndo}
+                  onRedo={onRedo}
                   onCropComplete={handlePdfCropComplete}
                   registerPageEl={registerPageEl}
                   registerCanvasEl={registerCanvasEl}
@@ -814,11 +1078,20 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
               <div
                 ref={docxWrapRef}
                 className={`docx-stage-wrap ${cropMode ? 'crop-active' : ''}`}
+                style={
+                  docxNaturalSize.width > 0
+                    ? {
+                        width: Math.round(docxNaturalSize.width * scale),
+                        height: Math.round(docxNaturalSize.height * scale),
+                      }
+                    : undefined
+                }
                 onPointerDown={handleDocxPointerDown}
                 onPointerMove={handleDocxPointerMove}
                 onPointerUp={handleDocxPointerUp}
               >
                 <div
+                  ref={docxScaleInnerRef}
                   data-docx-scale-wrap="true"
                   className="docx-scale-inner"
                   style={{
@@ -827,6 +1100,40 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
                   }}
                 >
                   <div ref={docxHostRef} className="docx-host" />
+                  <div className="docx-ink-layer">
+                    {docxSections.map((sec) => (
+                      <div
+                        key={sec.pageNumber}
+                        className="docx-ink-page-slot"
+                        style={{
+                          left: sec.left,
+                          top: sec.top,
+                          width: sec.width,
+                          height: sec.height,
+                        }}
+                      >
+                        <DocPageInkCanvas
+                          pageNumber={sec.pageNumber}
+                          logicalWidth={sec.width}
+                          logicalHeight={sec.height}
+                          cssWidth={sec.width}
+                          cssHeight={sec.height}
+                          renderScale={Math.max(1, scale)}
+                          inView={true}
+                          interactive={docMode === 'draw' && isDrawableBoardTool(tool) && !spaceDown}
+                          strokes={docStrokes[sec.pageNumber] ?? []}
+                          tool={tool}
+                          color={color}
+                          size={size}
+                          palmRejection={palmRejection}
+                          pressureSensitivity={pressureSensitivity}
+                          onChangeStrokes={onChangeDocStrokes}
+                          onUndo={onUndo}
+                          onRedo={onRedo}
+                        />
+                      </div>
+                    ))}
+                  </div>
                 </div>
                 {docxCropRect && (
                   <div
@@ -845,10 +1152,10 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
             {!loading && (
               <div className="pdf-hint-pill">
                 {cropMode
-                  ? isDocx && docxStats
-                    ? `Word: ${docxStats.ommlCount} công thức OMML · ${docxStats.metafileConvertedCount} ảnh WMF/MathType · Cuộn liền mạch & kéo khoanh cắt đề`
-                    : 'Cuộn chuột sang trang tự động · Kéo khoanh bất kỳ vùng nào để cắt đề sang bảng viết'
-                  : 'Đang tắt chế độ Cắt đề — bật lại nút "Cắt đề" khi muốn trích câu hỏi'}
+                  ? 'Đang bật Cắt đề — kéo khoanh vùng bất kỳ để dán sang bảng viết (bấm "Viết đề" để viết trực tiếp)'
+                  : isDocx && docxStats
+                  ? `Word: ${docxStats.ommlCount} công thức OMML · ${docxStats.metafileConvertedCount} ảnh WMF/MathType · Viết trực tiếp lên đề hoặc bấm "Cắt đề"`
+                  : 'Đang bật Viết đề — viết/đánh dấu/tẩy trực tiếp lên PDF bằng công cụ trên thanh trên, hoặc bấm "Cắt đề"'}
               </div>
             )}
           </div>

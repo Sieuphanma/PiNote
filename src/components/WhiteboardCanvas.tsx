@@ -13,7 +13,15 @@ import {
 } from 'lucide-react';
 import type { CanvasObject, Page, Stroke, StrokePoint, ToolType } from '../types/note';
 import { renderPaperTemplate } from '../utils/templates';
-import { hitTestStroke, renderStroke } from '../utils/strokeRenderer';
+import {
+  hitTestStroke,
+  isDrawableBoardTool,
+  isShapeToolType,
+  renderLaserTrail,
+  renderStroke,
+  type LaserPoint,
+} from '../utils/strokeRenderer';
+import { extractPredictedPoints, InkStabilizer } from '../utils/inkEngine';
 import { renderGeometry3D } from '../utils/geometry3d';
 import { renderGraph } from '../utils/graphRenderer';
 import { renderVariationTable } from '../utils/variationRenderer';
@@ -63,13 +71,6 @@ interface WhiteboardCanvasProps {
   onRedo: () => void;
   onEditObject: (obj: CanvasObject) => void;
   onZoomChange?: (zoom: number) => void;
-}
-
-interface LaserPoint {
-  x: number;
-  y: number;
-  time: number;
-  strokeId: number;
 }
 
 interface RectBox {
@@ -259,7 +260,19 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
     const liveCanvasRef = useRef<HTMLCanvasElement>(null);
 
     const [zoom, setZoom] = useState(0.72);
+    const [settledZoom, setSettledZoom] = useState(0.72);
     const [pan, setPan] = useState({ x: 32, y: 24 });
+
+    useEffect(() => {
+      const t = window.setTimeout(() => setSettledZoom(zoom), 120);
+      return () => clearTimeout(t);
+    }, [zoom]);
+
+    const inkDpr = useMemo(() => {
+      const base = Math.max(1.5, (window.devicePixelRatio || 1) * Math.max(1, settledZoom));
+      const safeMaxBySize = Math.min(2.5, 4080 / Math.max(page.width, page.height));
+      return Math.min(safeMaxBySize, base);
+    }, [page.height, page.width, settledZoom]);
     const [spaceDown, setSpaceDown] = useState(false);
     const [containerHeight, setContainerHeight] = useState(800);
     const [overscrollHint, setOverscrollHint] = useState(false);
@@ -324,6 +337,9 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
 
     // Drawing & selection refs (kept in refs for 60–120Hz zero-re-render smoothness)
     const activeStrokeRef = useRef<Stroke | null>(null);
+    const stabilizerRef = useRef<InkStabilizer | null>(null);
+    const predictedPtsRef = useRef<StrokePoint[]>([]);
+    const liveRafRef = useRef<number | null>(null);
     const activePointerIdRef = useRef<number | null>(null);
     const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
     const panDragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
@@ -768,37 +784,42 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       }
     }, [page.id, page.template, page.width, page.height, page.backgroundImage]);
 
-    // Render Active Committed Ink Canvas
+    // Render Active Committed Ink Canvas (scales cleanly up to 3x when zoomed in)
     useEffect(() => {
       const canvas = inkCanvasRef.current;
       if (!canvas) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.round(page.width * dpr);
-      canvas.height = Math.round(page.height * dpr);
+      canvas.width = Math.round(page.width * inkDpr);
+      canvas.height = Math.round(page.height * inkDpr);
       const ctx = canvas.getContext('2d')!;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.setTransform(inkDpr, 0, 0, inkDpr, 0, 0);
       ctx.clearRect(0, 0, page.width, page.height);
 
       for (const stroke of page.strokes) {
         renderStroke(ctx, stroke, selectedStrokeIds.has(stroke.id));
       }
-    }, [page.id, page.strokes, page.width, page.height, selectedStrokeIds]);
+    }, [inkDpr, page.id, page.strokes, page.width, page.height, selectedStrokeIds]);
 
-    // Helper: draw active live layer (active stroke, Snipping-Tool marquee rectangle, laser trail)
+    // Helper: draw active live layer (active stroke + predicted tip, marquee rectangle, laser trail)
     const redrawLiveLayer = useCallback(() => {
       const canvas = liveCanvasRef.current;
       if (!canvas) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (canvas.width !== Math.round(page.width * dpr) || canvas.height !== Math.round(page.height * dpr)) {
-        canvas.width = Math.round(page.width * dpr);
-        canvas.height = Math.round(page.height * dpr);
+      const targetW = Math.round(page.width * inkDpr);
+      const targetH = Math.round(page.height * inkDpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
       const ctx = canvas.getContext('2d')!;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.setTransform(inkDpr, 0, 0, inkDpr, 0, 0);
       ctx.clearRect(0, 0, page.width, page.height);
 
       if (activeStrokeRef.current) {
-        renderStroke(ctx, activeStrokeRef.current, false);
+        const pred = predictedPtsRef.current;
+        const displayStroke =
+          pred.length > 0
+            ? { ...activeStrokeRef.current, points: [...activeStrokeRef.current.points, ...pred] }
+            : activeStrokeRef.current;
+        renderStroke(ctx, displayStroke, false);
       }
 
       // Draw crisp Snipping-Tool dashed rectangular marquee
@@ -831,45 +852,18 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       }
 
       // Draw glowing laser pointer trail
-      const now = performance.now();
-      const lifetime = 1500;
-      const alive = laserPointsRef.current.filter((p) => now - p.time < lifetime);
-      laserPointsRef.current = alive;
-      if (alive.length > 1) {
-        ctx.save();
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        for (let i = 1; i < alive.length; i++) {
-          const prev = alive[i - 1];
-          const curr = alive[i];
-          if (prev.strokeId !== curr.strokeId) continue;
-          const alpha = Math.max(0, 1 - (now - curr.time) / lifetime);
-          ctx.strokeStyle = `rgba(239, 68, 68, ${alpha * 0.45})`;
-          ctx.lineWidth = 14 * alpha + 3;
-          ctx.beginPath();
-          ctx.moveTo(prev.x, prev.y);
-          ctx.lineTo(curr.x, curr.y);
-          ctx.stroke();
-          ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.95})`;
-          ctx.lineWidth = 4 * alpha + 1;
-          ctx.beginPath();
-          ctx.moveTo(prev.x, prev.y);
-          ctx.lineTo(curr.x, curr.y);
-          ctx.stroke();
-        }
-        const head = alive[alive.length - 1];
-        const headAlpha = Math.max(0, 1 - (now - head.time) / lifetime);
-        ctx.fillStyle = `rgba(239, 68, 68, ${headAlpha})`;
-        ctx.beginPath();
-        ctx.arc(head.x, head.y, 7, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = `rgba(255, 255, 255, ${headAlpha})`;
-        ctx.beginPath();
-        ctx.arc(head.x, head.y, 3, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+      if (laserPointsRef.current.length > 0) {
+        laserPointsRef.current = renderLaserTrail(ctx, laserPointsRef.current, performance.now());
       }
-    }, [page.height, page.width]);
+    }, [inkDpr, page.height, page.width]);
+
+    const scheduleLiveRedraw = useCallback(() => {
+      if (liveRafRef.current !== null) return;
+      liveRafRef.current = requestAnimationFrame(() => {
+        liveRafRef.current = null;
+        redrawLiveLayer();
+      });
+    }, [redrawLiveLayer]);
 
     const startLaserLoop = useCallback(() => {
       if (laserRafRef.current !== null) return;
@@ -887,6 +881,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
     useEffect(() => {
       return () => {
         if (laserRafRef.current !== null) cancelAnimationFrame(laserRafRef.current);
+        if (liveRafRef.current !== null) cancelAnimationFrame(liveRafRef.current);
         if (overscrollResetTimerRef.current) clearTimeout(overscrollResetTimerRef.current);
       };
     }, []);
@@ -1185,6 +1180,8 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         touchMapRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (touchMapRef.current.size >= 2) {
           activeStrokeRef.current = null;
+          stabilizerRef.current = null;
+          predictedPtsRef.current = [];
           activePointerIdRef.current = null;
           marqueeRef.current = null;
           redrawLiveLayer();
@@ -1315,7 +1312,6 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         setSelectedObjectIds(new Set());
       }
       const pt = snapToRuler(rawPt);
-      const pressure = pressureSensitivity && e.pressure > 0 ? e.pressure : 0.65;
       const strokeTool = tool as Stroke['tool'];
       const strokeSize =
         strokeTool === 'highlighter'
@@ -1323,15 +1319,39 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
           : strokeTool === 'chalk'
           ? Math.max(6, size * 1.9)
           : size;
+      const evtTime = e.nativeEvent.timeStamp || performance.now();
 
-      activeStrokeRef.current = {
-        id: uid('st'),
-        tool: strokeTool,
-        color,
-        size: strokeSize,
-        opacity: strokeTool === 'highlighter' ? 0.36 : 1,
-        points: [{ x: pt.x, y: pt.y, p: pressure, t: performance.now() }],
-      };
+      if (!isShapeToolType(strokeTool)) {
+        const stab = new InkStabilizer(
+          pt.x,
+          pt.y,
+          e.pressure,
+          evtTime,
+          e.pointerType,
+          pressureSensitivity
+        );
+        stabilizerRef.current = stab;
+        predictedPtsRef.current = [];
+        activeStrokeRef.current = {
+          id: uid('st'),
+          tool: strokeTool,
+          color,
+          size: strokeSize,
+          opacity: strokeTool === 'highlighter' ? 0.36 : 1,
+          points: [stab.getInitialPoint()],
+        };
+      } else {
+        stabilizerRef.current = null;
+        predictedPtsRef.current = [];
+        activeStrokeRef.current = {
+          id: uid('st'),
+          tool: strokeTool,
+          color,
+          size: strokeSize,
+          opacity: 1,
+          points: [{ x: pt.x, y: pt.y, p: 0.7, t: evtTime }],
+        };
+      }
       redrawLiveLayer();
     };
 
@@ -1448,25 +1468,45 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         return;
       }
 
-      const nativeEvt = e.nativeEvent as PointerEvent;
+      const nativeEvt = e.nativeEvent as PointerEvent & { getPredictedEvents?: () => PointerEvent[] };
       const coalesced = nativeEvt.getCoalescedEvents ? nativeEvt.getCoalescedEvents() : [nativeEvt];
+      const minDist = Math.max(0.35, 0.7 / Math.max(0.5, zoom));
+      const stab = stabilizerRef.current;
+
       for (const ce of coalesced) {
         const pt = snapToRuler(clientToPage(ce.clientX, ce.clientY, dtTarget.top));
-        const last = stroke.points[stroke.points.length - 1];
-        const dist = Math.hypot(pt.x - last.x, pt.y - last.y);
-        if (dist < 1.3) continue;
-
-        let pressure = pressureSensitivity && ce.pressure > 0 ? ce.pressure : 0.65;
-        if (pressureSensitivity && (ce.pointerType === 'mouse' || ce.pressure === 0.5 || ce.pressure === 0)) {
-          const dt = Math.max(1, performance.now() - (last.t ?? performance.now()));
-          const speed = dist / dt;
-          const targetP = Math.max(0.32, Math.min(0.95, 0.88 - speed * 0.18));
-          pressure = last.p * 0.65 + targetP * 0.35;
+        if (stab) {
+          const sample = stab.pushSample(
+            pt.x,
+            pt.y,
+            ce.pressure,
+            ce.timeStamp || performance.now(),
+            ce.pointerType || e.pointerType,
+            minDist
+          );
+          if (sample) stroke.points.push(sample);
+        } else {
+          const last = stroke.points[stroke.points.length - 1];
+          const dist = Math.hypot(pt.x - last.x, pt.y - last.y);
+          if (dist >= minDist) {
+            stroke.points.push({ x: pt.x, y: pt.y, p: 0.68, t: ce.timeStamp || performance.now() });
+          }
         }
-        const sp: StrokePoint = { x: pt.x, y: pt.y, p: pressure, t: performance.now() };
-        stroke.points.push(sp);
       }
-      redrawLiveLayer();
+
+      // Temporary predictive lookahead to eliminate pen-tip lag during live drawing
+      if (!showRuler && (stroke.tool === 'pen' || stroke.tool === 'fineliner')) {
+        predictedPtsRef.current = extractPredictedPoints(
+          nativeEvt,
+          stroke.points[stroke.points.length - 1],
+          (cx, cy) => clientToPage(cx, cy, dtTarget.top),
+          32
+        );
+      } else {
+        predictedPtsRef.current = [];
+      }
+
+      scheduleLiveRedraw();
     };
 
     const handlePointerUp = (e: React.PointerEvent) => {
@@ -1558,7 +1598,22 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
 
       if (activeStrokeRef.current) {
         const finished = activeStrokeRef.current;
+        if (stabilizerRef.current) {
+          const endPt = snapToRuler(clientToPage(e.clientX, e.clientY, dtTarget.top));
+          const finalPt = stabilizerRef.current.finishAt(
+            endPt.x,
+            endPt.y,
+            e.nativeEvent.timeStamp || performance.now()
+          );
+          if (finalPt) finished.points.push(finalPt);
+        }
         activeStrokeRef.current = null;
+        stabilizerRef.current = null;
+        predictedPtsRef.current = [];
+        if (liveRafRef.current !== null) {
+          cancelAnimationFrame(liveRafRef.current);
+          liveRafRef.current = null;
+        }
         redrawLiveLayer();
         onChangeStrokes([...dtTarget.strokes, finished], true, dtTarget.pageId);
       }
@@ -1718,6 +1773,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         : 'cursor-pen';
 
     const allowDirectObjectDrag = tool === 'hand' || tool === 'text';
+    const selectionPassThrough = isDrawableBoardTool(tool) && selectedStrokeIds.size === 0 && !spaceDown;
     const hasClipboard = Boolean(clipboard && (clipboard.strokes.length > 0 || clipboard.objects.length > 0));
 
     return (
@@ -1954,27 +2010,31 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
             {selectedBounds && (
               <div
                 data-obj-control="true"
-                className="lasso-selection-box"
+                className={`lasso-selection-box ${selectionPassThrough ? 'pass-through' : ''}`}
                 style={{
                   left: selectedBounds.minX,
                   top: selectedBounds.minY,
                   width: Math.max(24, selectedBounds.maxX - selectedBounds.minX),
                   height: Math.max(24, selectedBounds.maxY - selectedBounds.minY),
                 }}
-                onPointerDown={startSelectionMove}
-                onDoubleClick={(e) => {
-                  e.stopPropagation();
-                  if (selectedObjectIds.size === 1 && selectedStrokeIds.size === 0) {
-                    const id = Array.from(selectedObjectIds)[0];
-                    const obj = currentObjectsRef.current.find((o) => o.id === id);
-                    if (obj) {
-                      if (obj.type === 'text') setEditingTextId(obj.id);
-                      else if (obj.type === 'geometry3d' || obj.type === 'graph' || obj.type === 'variation') {
-                        onEditObject(obj);
+                onPointerDown={selectionPassThrough ? undefined : startSelectionMove}
+                onDoubleClick={
+                  selectionPassThrough
+                    ? undefined
+                    : (e) => {
+                        e.stopPropagation();
+                        if (selectedObjectIds.size === 1 && selectedStrokeIds.size === 0) {
+                          const id = Array.from(selectedObjectIds)[0];
+                          const obj = currentObjectsRef.current.find((o) => o.id === id);
+                          if (obj) {
+                            if (obj.type === 'text') setEditingTextId(obj.id);
+                            else if (obj.type === 'geometry3d' || obj.type === 'graph' || obj.type === 'variation') {
+                              onEditObject(obj);
+                            }
+                          }
+                        }
                       }
-                    }
-                  }
-                }}
+                }
               >
                 {(['nw', 'ne', 'sw', 'se'] as ResizeCorner[]).map((corner) => (
                   <div
@@ -1987,6 +2047,17 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
                 ))}
 
                 <div className="lasso-toolbar" onPointerDown={(e) => e.stopPropagation()}>
+                  {selectionPassThrough && (
+                    <button
+                      type="button"
+                      className="lasso-move-grip"
+                      title="Nhấn giữ để kéo di chuyển đối tượng"
+                      onPointerDown={startSelectionMove}
+                    >
+                      <Move size={13} />
+                      <span>Kéo</span>
+                    </button>
+                  )}
                   <button type="button" onClick={() => copySelected()} title="Sao chép (Ctrl+C)">
                     <Copy size={13} />
                     <span>Copy</span>

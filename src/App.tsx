@@ -50,10 +50,22 @@ import { VariationTableModal } from './components/VariationTableModal';
 import { ScientificCalc } from './components/ScientificCalc';
 import { TemplatePicker } from './components/TemplatePicker';
 import { LectureRecorder } from './components/LectureRecorder';
+import { CountdownTimer } from './components/CountdownTimer';
 
 interface PageSnapshot {
   strokes: Stroke[];
   objects: CanvasObject[];
+}
+
+type NotebookHistoryEntry =
+  | { kind: 'board'; pageId: string; prev: PageSnapshot; next: PageSnapshot }
+  | { kind: 'doc'; pageNum: number; prev: Stroke[]; next: Stroke[] };
+
+interface NotebookHistoryState {
+  past: NotebookHistoryEntry[];
+  future: NotebookHistoryEntry[];
+  boardBaselines: Map<string, PageSnapshot>;
+  docBaselines: Map<number, Stroke[]>;
 }
 
 interface TauriOpenedFile {
@@ -89,7 +101,7 @@ export default function App() {
   // Tool state
   const [tool, setTool] = useState<ToolType>('pen');
   const [color, setColor] = useState<string>('#1e293b');
-  const [size, setSize] = useState<number>(2);
+  const [size, setSize] = useState<number>(2.5);
   const [zoom, setZoom] = useState<number>(0.72);
 
   // Panels & Modals
@@ -107,6 +119,7 @@ export default function App() {
   const [variationModal, setVariationModal] = useState<{ open: boolean; editingObj?: CanvasObject }>({ open: false });
   const [calcOpen, setCalcOpen] = useState(false);
   const [recorderOpen, setRecorderOpen] = useState(false);
+  const [timerOpen, setTimerOpen] = useState(false);
   const [presentationMode, setPresentationMode] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<{ strokes: Stroke[]; objects: CanvasObject[] } | null>(null);
@@ -114,8 +127,8 @@ export default function App() {
   const [boardPageInput, setBoardPageInput] = useState('1');
   const [boardInputFocused, setBoardInputFocused] = useState(false);
 
-  // Undo / Redo stacks keyed by pageId
-  const historyRef = useRef<Map<string, { past: PageSnapshot[]; future: PageSnapshot[] }>>(new Map());
+  // Undo / Redo stacks keyed by notebookId (supports both whiteboard pages & PDF/Word pages!)
+  const historyRef = useRef<Map<string, NotebookHistoryState>>(new Map());
   const [, setHistoryTick] = useState(0);
 
   const whiteboardRef = useRef<WhiteboardHandle>(null);
@@ -164,6 +177,7 @@ export default function App() {
             title: payload.name.replace(/\.(pdf|docx)$/i, '') || targetNb.title,
             pdfFileId: pdfId,
             pdfFileName: payload.name,
+            docStrokes: {},
             updatedAt: Date.now(),
           };
           setNotebooks([updated]);
@@ -171,7 +185,9 @@ export default function App() {
         } else {
           setNotebooks((prev) =>
             prev.map((nb, idx) =>
-              idx === 0 ? { ...nb, pdfFileId: pdfId, pdfFileName: payload.name, updatedAt: Date.now() } : nb
+              idx === 0
+                ? { ...nb, pdfFileId: pdfId, pdfFileName: payload.name, docStrokes: {}, updatedAt: Date.now() }
+                : nb
             )
           );
         }
@@ -277,28 +293,45 @@ export default function App() {
   );
 
   // History helpers
-  const ensureHistory = (page: Page) => {
-    let h = historyRef.current.get(page.id);
+  const ensureNotebookHistory = useCallback((notebookId: string): NotebookHistoryState => {
+    let h = historyRef.current.get(notebookId);
     if (!h) {
-      h = { past: [{ strokes: page.strokes, objects: page.objects }], future: [] };
-      historyRef.current.set(page.id, h);
+      h = {
+        past: [],
+        future: [],
+        boardBaselines: new Map(),
+        docBaselines: new Map(),
+      };
+      historyRef.current.set(notebookId, h);
     }
     return h;
-  };
+  }, []);
 
   const commitPageChange = useCallback(
     (patch: Partial<Page>, pushHistory = false, targetPageId?: string) => {
+      if (!activeNotebook) return;
       const target =
-        (targetPageId ? activeNotebook?.pages.find((p) => p.id === targetPageId) : activePage) ?? activePage;
+        (targetPageId ? activeNotebook.pages.find((p) => p.id === targetPageId) : activePage) ?? activePage;
       if (!target) return;
-      if (pushHistory) {
-        const h = ensureHistory(target);
-        const nextStrokes = patch.strokes ?? target.strokes;
-        const nextObjects = patch.objects ?? target.objects;
-        h.past = [...h.past.slice(-45), { strokes: nextStrokes, objects: nextObjects }];
-        h.future = [];
-        setHistoryTick((t) => t + 1);
+
+      if (patch.strokes !== undefined || patch.objects !== undefined) {
+        const nh = ensureNotebookHistory(activeNotebook.id);
+        if (!nh.boardBaselines.has(target.id)) {
+          nh.boardBaselines.set(target.id, { strokes: target.strokes, objects: target.objects });
+        }
+        if (pushHistory) {
+          const prev = nh.boardBaselines.get(target.id)!;
+          const next: PageSnapshot = {
+            strokes: patch.strokes ?? target.strokes,
+            objects: patch.objects ?? target.objects,
+          };
+          nh.past = [...nh.past.slice(-60), { kind: 'board', pageId: target.id, prev, next }];
+          nh.future = [];
+          nh.boardBaselines.set(target.id, next);
+          setHistoryTick((t) => t + 1);
+        }
       }
+
       updateActiveNotebook((nb) => ({
         ...nb,
         pages: nb.pages.map((p) =>
@@ -306,42 +339,81 @@ export default function App() {
         ),
       }));
     },
-    [activeNotebook, activePage, updateActiveNotebook]
+    [activeNotebook, activePage, ensureNotebookHistory, updateActiveNotebook]
+  );
+
+  const handleDocStrokesChange = useCallback(
+    (docPageNum: number, strokes: Stroke[], pushHistory = false) => {
+      if (!activeNotebook) return;
+      const nh = ensureNotebookHistory(activeNotebook.id);
+      if (!nh.docBaselines.has(docPageNum)) {
+        nh.docBaselines.set(docPageNum, activeNotebook.docStrokes?.[docPageNum] ?? []);
+      }
+      if (pushHistory) {
+        const prev = nh.docBaselines.get(docPageNum)!;
+        nh.past = [...nh.past.slice(-60), { kind: 'doc', pageNum: docPageNum, prev, next: strokes }];
+        nh.future = [];
+        nh.docBaselines.set(docPageNum, strokes);
+        setHistoryTick((t) => t + 1);
+      }
+      updateActiveNotebook((nb) => ({
+        ...nb,
+        docStrokes: { ...(nb.docStrokes ?? {}), [docPageNum]: strokes },
+      }));
+    },
+    [activeNotebook, ensureNotebookHistory, updateActiveNotebook]
   );
 
   const handleUndo = useCallback(() => {
-    if (!activePage) return;
-    const h = ensureHistory(activePage);
-    if (h.past.length <= 1) return;
-    const current = h.past.pop()!;
-    h.future.push(current);
-    const prev = h.past[h.past.length - 1];
+    if (!activeNotebook) return;
+    const nh = ensureNotebookHistory(activeNotebook.id);
+    const entry = nh.past.pop();
+    if (!entry) return;
+    nh.future.push(entry);
     setHistoryTick((t) => t + 1);
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      pages: nb.pages.map((p) =>
-        p.id === activePage.id ? { ...p, strokes: prev.strokes, objects: prev.objects } : p
-      ),
-    }));
-  }, [activePage, updateActiveNotebook]);
+    if (entry.kind === 'board') {
+      nh.boardBaselines.set(entry.pageId, entry.prev);
+      updateActiveNotebook((nb) => ({
+        ...nb,
+        pages: nb.pages.map((p) =>
+          p.id === entry.pageId ? { ...p, strokes: entry.prev.strokes, objects: entry.prev.objects } : p
+        ),
+      }));
+    } else {
+      nh.docBaselines.set(entry.pageNum, entry.prev);
+      updateActiveNotebook((nb) => ({
+        ...nb,
+        docStrokes: { ...(nb.docStrokes ?? {}), [entry.pageNum]: entry.prev },
+      }));
+    }
+  }, [activeNotebook, ensureNotebookHistory, updateActiveNotebook]);
 
   const handleRedo = useCallback(() => {
-    if (!activePage) return;
-    const h = ensureHistory(activePage);
-    if (h.future.length === 0) return;
-    const next = h.future.pop()!;
-    h.past.push(next);
+    if (!activeNotebook) return;
+    const nh = ensureNotebookHistory(activeNotebook.id);
+    const entry = nh.future.pop();
+    if (!entry) return;
+    nh.past.push(entry);
     setHistoryTick((t) => t + 1);
-    updateActiveNotebook((nb) => ({
-      ...nb,
-      pages: nb.pages.map((p) =>
-        p.id === activePage.id ? { ...p, strokes: next.strokes, objects: next.objects } : p
-      ),
-    }));
-  }, [activePage, updateActiveNotebook]);
+    if (entry.kind === 'board') {
+      nh.boardBaselines.set(entry.pageId, entry.next);
+      updateActiveNotebook((nb) => ({
+        ...nb,
+        pages: nb.pages.map((p) =>
+          p.id === entry.pageId ? { ...p, strokes: entry.next.strokes, objects: entry.next.objects } : p
+        ),
+      }));
+    } else {
+      nh.docBaselines.set(entry.pageNum, entry.next);
+      updateActiveNotebook((nb) => ({
+        ...nb,
+        docStrokes: { ...(nb.docStrokes ?? {}), [entry.pageNum]: entry.next },
+      }));
+    }
+  }, [activeNotebook, ensureNotebookHistory, updateActiveNotebook]);
 
-  const activeHistory = activePage ? historyRef.current.get(activePage.id) : undefined;
-  const canUndo = (activeHistory?.past.length ?? 0) > 1;
+  const activeHistory = activeNotebook ? historyRef.current.get(activeNotebook.id) : undefined;
+  const canUndo = (activeHistory?.past.length ?? 0) > 0;
   const canRedo = (activeHistory?.future.length ?? 0) > 0;
 
   // Settings updater
@@ -576,7 +648,14 @@ export default function App() {
     const pdfId = activeNotebook.pdfFileId ?? uid('pdf');
     await savePdfFile({ id: pdfId, name: file.name, data: buffer, updatedAt: Date.now() });
     setPdfBuffer(buffer);
-    updateActiveNotebook((nb) => ({ ...nb, pdfFileId: pdfId, pdfFileName: file.name }));
+    const nh = historyRef.current.get(activeNotebook.id);
+    if (nh) {
+      nh.docBaselines.clear();
+      nh.past = nh.past.filter((e) => e.kind !== 'doc');
+      nh.future = nh.future.filter((e) => e.kind !== 'doc');
+      setHistoryTick((t) => t + 1);
+    }
+    updateActiveNotebook((nb) => ({ ...nb, pdfFileId: pdfId, pdfFileName: file.name, docStrokes: {} }));
     showToast(`Đã mở tài liệu: ${file.name}`);
   };
 
@@ -770,6 +849,8 @@ export default function App() {
           }}
           showRuler={settings.showRuler}
           onToggleRuler={() => patchSettings({ showRuler: !settings.showRuler })}
+          timerOpen={timerOpen}
+          onToggleTimer={() => setTimerOpen((v) => !v)}
           pdfOpen={pdfOpen}
           onTogglePdf={() => setPdfOpen((v) => !v)}
           onOpenTemplates={() => setTemplatePickerOpen(true)}
@@ -845,6 +926,16 @@ export default function App() {
               <PdfSplitPane
                 pdfBuffer={pdfBuffer}
                 pdfName={activeNotebook.pdfFileName ?? ''}
+                tool={tool}
+                color={color}
+                size={size}
+                palmRejection={settings.palmRejection}
+                pressureSensitivity={settings.pressureSensitivity}
+                docStrokes={activeNotebook.docStrokes ?? {}}
+                onChangeDocStrokes={handleDocStrokesChange}
+                onSelectTool={setTool}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
                 onUploadPdf={handleUploadPdf}
                 onCropToBoard={handleCropPdfToBoard}
                 onUsePageAsBackground={handleUsePdfPageAsBackground}
@@ -1071,6 +1162,8 @@ export default function App() {
       )}
 
       {calcOpen && <ScientificCalc onClose={() => setCalcOpen(false)} />}
+
+      {timerOpen && <CountdownTimer onClose={() => setTimerOpen(false)} />}
 
       {recorderOpen && (
         <LectureRecorder

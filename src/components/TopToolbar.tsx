@@ -27,6 +27,7 @@ import {
   Square,
   Sun,
   Table2,
+  Timer,
   Trash2,
   Triangle,
   Type,
@@ -54,6 +55,8 @@ interface TopToolbarProps {
   onTogglePalmRejection: () => void;
   showRuler: boolean;
   onToggleRuler: () => void;
+  timerOpen: boolean;
+  onToggleTimer: () => void;
   pdfOpen: boolean;
   onTogglePdf: () => void;
   onOpenTemplates: () => void;
@@ -114,6 +117,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onTogglePalmRejection,
   showRuler,
   onToggleRuler,
+  timerOpen,
+  onToggleTimer,
   pdfOpen,
   onTogglePdf,
   onOpenTemplates,
@@ -327,6 +332,15 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           title="Thước kẻ ảo (hút nét thẳng)"
         >
           <Ruler size={17} />
+        </button>
+
+        <button
+          type="button"
+          className={`tb-btn ${timerOpen ? 'active' : ''}`}
+          onClick={onToggleTimer}
+          title="Đồng hồ bấm giờ ngược"
+        >
+          <Timer size={17} />
         </button>
       </div>
 

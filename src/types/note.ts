@@ -218,6 +218,7 @@ export interface Notebook {
   activePageId: string;
   pdfFileId?: string;
   pdfFileName?: string;
+  docStrokes?: Record<number, Stroke[]>;
 }
 
 export interface StoredPdfFile {
