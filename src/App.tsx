@@ -110,6 +110,9 @@ export default function App() {
   const [presentationMode, setPresentationMode] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<{ strokes: Stroke[]; objects: CanvasObject[] } | null>(null);
+  const [boardScrollReq, setBoardScrollReq] = useState<{ pageId: string; seq: number }>({ pageId: '', seq: 0 });
+  const [boardPageInput, setBoardPageInput] = useState('1');
+  const [boardInputFocused, setBoardInputFocused] = useState(false);
 
   // Undo / Redo stacks keyed by pageId
   const historyRef = useRef<Map<string, { past: PageSnapshot[]; future: PageSnapshot[] }>>(new Map());
@@ -284,12 +287,14 @@ export default function App() {
   };
 
   const commitPageChange = useCallback(
-    (patch: Partial<Page>, pushHistory = false) => {
-      if (!activePage) return;
+    (patch: Partial<Page>, pushHistory = false, targetPageId?: string) => {
+      const target =
+        (targetPageId ? activeNotebook?.pages.find((p) => p.id === targetPageId) : activePage) ?? activePage;
+      if (!target) return;
       if (pushHistory) {
-        const h = ensureHistory(activePage);
-        const nextStrokes = patch.strokes ?? activePage.strokes;
-        const nextObjects = patch.objects ?? activePage.objects;
+        const h = ensureHistory(target);
+        const nextStrokes = patch.strokes ?? target.strokes;
+        const nextObjects = patch.objects ?? target.objects;
         h.past = [...h.past.slice(-45), { strokes: nextStrokes, objects: nextObjects }];
         h.future = [];
         setHistoryTick((t) => t + 1);
@@ -297,11 +302,11 @@ export default function App() {
       updateActiveNotebook((nb) => ({
         ...nb,
         pages: nb.pages.map((p) =>
-          p.id === activePage.id ? { ...p, ...patch, updatedAt: Date.now() } : p
+          p.id === target.id ? { ...p, ...patch, updatedAt: Date.now() } : p
         ),
       }));
     },
-    [activePage, updateActiveNotebook]
+    [activeNotebook, activePage, updateActiveNotebook]
   );
 
   const handleUndo = useCallback(() => {
@@ -451,11 +456,22 @@ export default function App() {
     showToast('Đã xóa vở');
   };
 
-  const handleSelectPage = (pageId: string) => {
-    updateActiveNotebook((nb) => ({ ...nb, activePageId: pageId }));
-  };
+  const handleScrollSelectPage = useCallback(
+    (pageId: string) => {
+      updateActiveNotebook((nb) => (nb.activePageId === pageId ? nb : { ...nb, activePageId: pageId }));
+    },
+    [updateActiveNotebook]
+  );
 
-  const handleAddPage = () => {
+  const handleSelectPage = useCallback(
+    (pageId: string) => {
+      updateActiveNotebook((nb) => ({ ...nb, activePageId: pageId }));
+      setBoardScrollReq((prev) => ({ pageId, seq: prev.seq + 1 }));
+    },
+    [updateActiveNotebook]
+  );
+
+  const handleAddPage = useCallback(() => {
     if (!activeNotebook || !activePage) return;
     const newPage = createBlankPage(activeNotebook.pages.length + 1, activePage.template);
     updateActiveNotebook((nb) => ({
@@ -463,7 +479,22 @@ export default function App() {
       pages: [...nb.pages, newPage],
       activePageId: newPage.id,
     }));
-  };
+    setBoardScrollReq((prev) => ({ pageId: newPage.id, seq: prev.seq + 1 }));
+  }, [activeNotebook, activePage, updateActiveNotebook]);
+
+  const handleAutoAppendPage = useCallback(() => {
+    if (!activeNotebook) return;
+    const lastPage = activeNotebook.pages[activeNotebook.pages.length - 1] ?? activePage;
+    const nextNum = activeNotebook.pages.length + 1;
+    const newPage = createBlankPage(nextNum, lastPage?.template ?? 'ruled-vn');
+    updateActiveNotebook((nb) => ({
+      ...nb,
+      pages: [...nb.pages, newPage],
+      activePageId: newPage.id,
+    }));
+    setBoardScrollReq((prev) => ({ pageId: newPage.id, seq: prev.seq + 1 }));
+    showToast(`Đã tự động thêm Trang ${nextNum}`);
+  }, [activeNotebook, activePage, showToast, updateActiveNotebook]);
 
   const handleDuplicatePage = (pageId: string) => {
     if (!activeNotebook) return;
@@ -680,6 +711,30 @@ export default function App() {
     }
   };
 
+  const activePageIdx = activeNotebook?.pages.findIndex((p) => p.id === activePage?.id) ?? 0;
+
+  useEffect(() => {
+    if (!boardInputFocused) {
+      setBoardPageInput(String(activePageIdx + 1));
+    }
+  }, [activePageIdx, boardInputFocused]);
+
+  const commitBoardPageInput = useCallback(() => {
+    if (!activeNotebook) return;
+    const total = activeNotebook.pages.length;
+    const parsed = parseInt(boardPageInput.trim(), 10);
+    if (!Number.isNaN(parsed) && parsed >= 1) {
+      const clamped = Math.max(1, Math.min(total, parsed));
+      const targetPage = activeNotebook.pages[clamped - 1];
+      if (targetPage) {
+        handleSelectPage(targetPage.id);
+      }
+      setBoardPageInput(String(clamped));
+    } else {
+      setBoardPageInput(String(activePageIdx + 1));
+    }
+  }, [activeNotebook, activePageIdx, boardPageInput, handleSelectPage]);
+
   if (!ready || !activeNotebook || !activePage) {
     return (
       <div className="boot-screen">
@@ -689,7 +744,6 @@ export default function App() {
     );
   }
 
-  const activePageIdx = activeNotebook.pages.findIndex((p) => p.id === activePage.id);
   const templateMeta = getTemplateMeta(activePage.template);
 
   return (
@@ -805,7 +859,10 @@ export default function App() {
         <main className="board-column">
           <WhiteboardCanvas
             ref={whiteboardRef}
+            notebookId={activeNotebook.id}
+            pages={activeNotebook.pages}
             page={activePage}
+            scrollRequest={boardScrollReq}
             tool={tool}
             color={color}
             size={size}
@@ -813,9 +870,13 @@ export default function App() {
             pressureSensitivity={settings.pressureSensitivity}
             showRuler={settings.showRuler}
             presentationMode={presentationMode}
-            onChangeStrokes={(strokes, commit) => commitPageChange({ strokes }, commit)}
-            onChangeObjects={(objects, commit) => commitPageChange({ objects }, commit)}
-            onChangePageContent={(strokes, objects, commit) => commitPageChange({ strokes, objects }, commit)}
+            onSelectPage={handleScrollSelectPage}
+            onAutoAppendPage={handleAutoAppendPage}
+            onChangeStrokes={(strokes, commit, pageId) => commitPageChange({ strokes }, commit, pageId)}
+            onChangeObjects={(objects, commit, pageId) => commitPageChange({ objects }, commit, pageId)}
+            onChangePageContent={(strokes, objects, commit, pageId) =>
+              commitPageChange({ strokes, objects }, commit, pageId)
+            }
             clipboard={clipboard}
             onCopyToClipboard={(data) => {
               setClipboard(data);
@@ -852,17 +913,47 @@ export default function App() {
                   className="icon-btn-sm"
                   disabled={activePageIdx <= 0}
                   onClick={() => handleSelectPage(activeNotebook.pages[activePageIdx - 1].id)}
+                  title="Trang trước"
                 >
                   <ChevronLeft size={16} />
                 </button>
-                <span>
-                  Trang <strong>{activePageIdx + 1}</strong> / {activeNotebook.pages.length}
+                <span className="board-page-jump">
+                  <span>Trang</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    className="board-page-input"
+                    aria-label="Số trang bảng viết"
+                    title="Xóa, nhập số trang rồi nhấn Enter để nhảy thẳng tới trang đó"
+                    value={boardPageInput}
+                    onFocus={(e) => {
+                      setBoardInputFocused(true);
+                      e.currentTarget.select();
+                    }}
+                    onChange={(e) => setBoardPageInput(e.target.value.replace(/[^\d]/g, ''))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitBoardPageInput();
+                        e.currentTarget.blur();
+                      } else if (e.key === 'Escape') {
+                        setBoardPageInput(String(activePageIdx + 1));
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onBlur={() => {
+                      setBoardInputFocused(false);
+                      commitBoardPageInput();
+                    }}
+                  />
+                  <span>/ {activeNotebook.pages.length}</span>
                 </span>
                 <button
                   type="button"
                   className="icon-btn-sm"
                   disabled={activePageIdx >= activeNotebook.pages.length - 1}
                   onClick={() => handleSelectPage(activeNotebook.pages[activePageIdx + 1].id)}
+                  title="Trang sau"
                 >
                   <ChevronRight size={16} />
                 </button>

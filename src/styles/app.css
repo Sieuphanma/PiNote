@@ -729,14 +729,31 @@ button {
   gap: 4px;
 }
 
-.pdf-page-input {
+.pdf-page-input,
+.board-page-input {
   width: 48px;
   padding: 3px 5px;
   text-align: center;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-surface);
+  color: var(--text-main);
   font-size: 12px;
+  font-weight: 600;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.pdf-page-input:focus,
+.board-page-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
+}
+
+.board-page-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .pdf-total {
@@ -781,7 +798,7 @@ button {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
 }
 
 .pdf-page-wrap {
@@ -789,6 +806,21 @@ button {
   box-shadow: var(--shadow-md);
   background: #fff;
   touch-action: none;
+  flex-shrink: 0;
+}
+
+.pdf-page-badge {
+  position: absolute;
+  bottom: 8px;
+  right: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.58);
+  color: #f8fafc;
+  pointer-events: none;
+  user-select: none;
 }
 
 .pdf-page-wrap.crop-active {
@@ -930,6 +962,13 @@ button {
   cursor: text;
 }
 
+.pages-stack-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  will-change: transform;
+}
+
 .page-sheet {
   position: absolute;
   top: 0;
@@ -937,6 +976,61 @@ button {
   box-shadow: 0 10px 35px rgba(15, 23, 42, 0.18);
   border-radius: 4px;
   overflow: hidden;
+  background: #ffffff;
+}
+
+.page-sheet.active-sheet {
+  box-shadow: 0 12px 38px rgba(15, 23, 42, 0.24), 0 0 0 2px rgba(37, 99, 235, 0.22);
+}
+
+.page-sheet.preview-sheet {
+  opacity: 0.98;
+}
+
+.board-page-tag {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  z-index: 6;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.12);
+  color: #334155;
+  pointer-events: none;
+  user-select: none;
+}
+
+.board-page-tag.active {
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+}
+
+.board-append-cue {
+  position: absolute;
+  left: 0;
+  height: 64px;
+  border: 2px dashed rgba(100, 116, 139, 0.45);
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: rgba(148, 163, 184, 0.08);
+  cursor: pointer;
+  transition: all 0.18s ease;
+  user-select: none;
+}
+
+.board-append-cue:hover,
+.board-append-cue.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(37, 99, 235, 0.1);
 }
 
 .sheet-canvas {

@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ClipboardPaste,
   Copy,
   Edit3,
   Move,
+  Plus,
   RotateCw,
   Trash2,
   ZoomIn,
@@ -34,7 +35,10 @@ export interface WhiteboardHandle {
 }
 
 interface WhiteboardCanvasProps {
+  notebookId: string;
+  pages: Page[];
   page: Page;
+  scrollRequest?: { pageId: string; seq: number };
   tool: ToolType;
   color: string;
   size: number;
@@ -43,9 +47,16 @@ interface WhiteboardCanvasProps {
   showRuler: boolean;
   presentationMode: boolean;
   clipboard: ClipboardData | null;
-  onChangeStrokes: (strokes: Stroke[], commitHistory?: boolean) => void;
-  onChangeObjects: (objects: CanvasObject[], commitHistory?: boolean) => void;
-  onChangePageContent: (strokes: Stroke[], objects: CanvasObject[], commitHistory?: boolean) => void;
+  onSelectPage: (pageId: string) => void;
+  onAutoAppendPage: () => void;
+  onChangeStrokes: (strokes: Stroke[], commitHistory?: boolean, targetPageId?: string) => void;
+  onChangeObjects: (objects: CanvasObject[], commitHistory?: boolean, targetPageId?: string) => void;
+  onChangePageContent: (
+    strokes: Stroke[],
+    objects: CanvasObject[],
+    commitHistory?: boolean,
+    targetPageId?: string
+  ) => void;
   onCopyToClipboard: (data: ClipboardData) => void;
   onNotify?: (msg: string) => void;
   onUndo: () => void;
@@ -70,6 +81,7 @@ interface RectBox {
 
 type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
 
+const PAGE_GAP = 40;
 const QUICK_RECOLORS = ['#0f172a', '#2563eb', '#dc2626', '#16a34a', '#7c3aed', '#f59e0b', '#ffffff'];
 
 function getStrokeBounds(stroke: Stroke): RectBox | null {
@@ -92,10 +104,133 @@ function rectsOverlap(a: RectBox, b: RectBox): boolean {
   return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
 }
 
+// Lightweight memoized preview renderer for non-active pages in the continuous vertical stack
+const PagePreviewSheet: React.FC<{
+  page: Page;
+  pageNumber: number;
+  top: number;
+  isNearView: boolean;
+}> = React.memo(({ page, pageNumber, top, isNearView }) => {
+  const bgRef = useRef<HTMLCanvasElement>(null);
+  const inkRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    if (!isNearView) return;
+    const canvas = bgRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    canvas.width = Math.round(page.width * dpr);
+    canvas.height = Math.round(page.height * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    renderPaperTemplate(ctx, page.template, page.width, page.height);
+
+    if (page.backgroundImage) {
+      let cancelled = false;
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled) return;
+        const ratio = Math.min(page.width / img.width, page.height / img.height);
+        const w = img.width * ratio;
+        const h = img.height * ratio;
+        ctx.drawImage(img, (page.width - w) / 2, (page.height - h) / 2, w, h);
+      };
+      img.src = page.backgroundImage;
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [isNearView, page.backgroundImage, page.height, page.template, page.width]);
+
+  useEffect(() => {
+    if (!isNearView) return;
+    const canvas = inkRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    canvas.width = Math.round(page.width * dpr);
+    canvas.height = Math.round(page.height * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, page.width, page.height);
+    for (const stroke of page.strokes) {
+      renderStroke(ctx, stroke, false);
+    }
+  }, [isNearView, page.height, page.strokes, page.width]);
+
+  return (
+    <div
+      className="page-sheet preview-sheet"
+      data-board-page-id={page.id}
+      style={{
+        width: page.width,
+        height: page.height,
+        top,
+        left: 0,
+      }}
+    >
+      <div className="board-page-tag">Trang {pageNumber}</div>
+      {isNearView && (
+        <>
+          <canvas
+            ref={bgRef}
+            className="sheet-canvas pointer-none"
+            style={{ width: page.width, height: page.height }}
+          />
+          <div className="sheet-objects-layer">
+            {page.objects.map((obj) => (
+              <div
+                key={obj.id}
+                className="canvas-obj"
+                style={{
+                  left: obj.x,
+                  top: obj.y,
+                  width: obj.width,
+                  height: obj.height,
+                }}
+              >
+                {obj.type === 'text' ? (
+                  <div
+                    className="obj-text-display"
+                    style={{
+                      fontSize: obj.fontSize ?? 20,
+                      color: obj.textColor ?? '#0f172a',
+                      background: obj.bgColor ?? 'transparent',
+                    }}
+                  >
+                    <MathText text={obj.text || ''} />
+                  </div>
+                ) : (
+                  <img
+                    src={obj.src}
+                    alt={obj.caption || obj.type}
+                    className="obj-img"
+                    draggable={false}
+                  />
+                )}
+              </div>
+            ))}
+          </div>
+          <canvas
+            ref={inkRef}
+            className="sheet-canvas pointer-none"
+            style={{ width: page.width, height: page.height }}
+          />
+        </>
+      )}
+    </div>
+  );
+});
+PagePreviewSheet.displayName = 'PagePreviewSheet';
+
 export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCanvasProps>(
   (
     {
+      notebookId,
+      pages,
       page,
+      scrollRequest,
       tool,
       color,
       size,
@@ -104,6 +239,8 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       showRuler,
       presentationMode,
       clipboard,
+      onSelectPage,
+      onAutoAppendPage,
       onChangeStrokes,
       onChangeObjects,
       onChangePageContent,
@@ -124,13 +261,15 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
     const [zoom, setZoom] = useState(0.72);
     const [pan, setPan] = useState({ x: 32, y: 24 });
     const [spaceDown, setSpaceDown] = useState(false);
+    const [containerHeight, setContainerHeight] = useState(800);
+    const [overscrollHint, setOverscrollHint] = useState(false);
 
     // Unified selection states (supports both strokes AND embedded objects together!)
     const [selectedStrokeIds, setSelectedStrokeIds] = useState<Set<string>>(new Set());
     const [selectedObjectIds, setSelectedObjectIds] = useState<Set<string>>(new Set());
     const [editingTextId, setEditingTextId] = useState<string | null>(null);
 
-    // Virtual ruler state (page coordinates)
+    // Virtual ruler state (active page coordinates)
     const [ruler, setRuler] = useState({ x: 320, y: 420, angle: 0, length: 520 });
     const rulerDragRef = useRef<{
       mode: 'move' | 'rotate';
@@ -140,6 +279,48 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       origY: number;
       origAngle: number;
     } | null>(null);
+
+    // Continuous vertical stack geometry
+    const pageLayouts = useMemo(() => {
+      const list: { page: Page; index: number; top: number; bottom: number }[] = [];
+      let y = 0;
+      for (let i = 0; i < pages.length; i++) {
+        const p = pages[i];
+        list.push({ page: p, index: i, top: y, bottom: y + p.height });
+        y += p.height + PAGE_GAP;
+      }
+      return list;
+    }, [pages]);
+
+    const totalWorldHeight =
+      pageLayouts.length > 0 ? pageLayouts[pageLayouts.length - 1].bottom : page.height;
+    const activeLayout = pageLayouts.find((l) => l.page.id === page.id) ?? pageLayouts[0];
+    const activeTop = activeLayout?.top ?? 0;
+    const activePageIndex = activeLayout?.index ?? 0;
+
+    // Keep latest layout & pan refs for smooth wheel/pointer handling
+    const pageLayoutsRef = useRef(pageLayouts);
+    pageLayoutsRef.current = pageLayouts;
+    const panRef = useRef(pan);
+    panRef.current = pan;
+    const zoomRef = useRef(zoom);
+    zoomRef.current = zoom;
+    const activePageIdRef = useRef(page.id);
+    activePageIdRef.current = page.id;
+
+    // Auto-append overscroll tracking
+    const overscrollDownRef = useRef(0);
+    const overscrollResetTimerRef = useRef<number | null>(null);
+    const lastAutoAppendRef = useRef(0);
+    const suppressScrollSpyUntilRef = useRef(0);
+
+    // Track which page a live stroke/marquee/eraser/laser belongs to (supports direct pen-down on any visible page!)
+    const drawingTargetRef = useRef<{ pageId: string; top: number; strokes: Stroke[]; objects: CanvasObject[] }>({
+      pageId: page.id,
+      top: activeTop,
+      strokes: page.strokes,
+      objects: page.objects,
+    });
 
     // Drawing & selection refs (kept in refs for 60–120Hz zero-re-render smoothness)
     const activeStrokeRef = useRef<Stroke | null>(null);
@@ -159,6 +340,17 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
     useEffect(() => {
       pasteCountRef.current = 0;
     }, [clipboard]);
+
+    // Track container height for virtualization & scroll bounds
+    useEffect(() => {
+      const el = containerRef.current;
+      if (!el) return;
+      const updateSize = () => setContainerHeight(el.clientHeight || 800);
+      updateSize();
+      const ro = new ResizeObserver(updateSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
 
     // Multi-touch gesture tracking (2-finger Undo, 3-finger Redo, Pinch Zoom)
     const touchMapRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -201,6 +393,76 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       [onZoomChange]
     );
 
+    const clampPanY = useCallback(
+      (rawY: number, currentZoom: number) => {
+        const vh = containerRef.current?.clientHeight || containerHeight;
+        const maxPanY = 28;
+        const minPanY = Math.min(24, vh - totalWorldHeight * currentZoom - 110);
+        return {
+          y: Math.max(minPanY, Math.min(maxPanY, rawY)),
+          minPanY,
+          maxPanY,
+        };
+      },
+      [containerHeight, totalWorldHeight]
+    );
+
+    const syncActivePageFromPan = useCallback(
+      (nextPanY: number, currentZoom: number) => {
+        if (performance.now() < suppressScrollSpyUntilRef.current) return;
+        const layouts = pageLayoutsRef.current;
+        if (layouts.length <= 1) return;
+        const vh = containerRef.current?.clientHeight || containerHeight;
+        const probeWorldY = (vh * 0.42 - nextPanY) / currentZoom;
+
+        let best = layouts[0];
+        let bestDist = Infinity;
+        for (const l of layouts) {
+          if (probeWorldY >= l.top - PAGE_GAP / 2 && probeWorldY <= l.bottom + PAGE_GAP / 2) {
+            best = l;
+            break;
+          }
+          const center = (l.top + l.bottom) / 2;
+          const dist = Math.abs(center - probeWorldY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = l;
+          }
+        }
+        if (best && best.page.id !== activePageIdRef.current) {
+          onSelectPage(best.page.id);
+        }
+      },
+      [containerHeight, onSelectPage]
+    );
+
+    const triggerAutoAppendIfOverscrolled = useCallback(
+      (deltaDown: number) => {
+        if (deltaDown <= 0) {
+          overscrollDownRef.current = 0;
+          setOverscrollHint(false);
+          return;
+        }
+        overscrollDownRef.current += deltaDown;
+        setOverscrollHint(true);
+        if (overscrollResetTimerRef.current) clearTimeout(overscrollResetTimerRef.current);
+        overscrollResetTimerRef.current = window.setTimeout(() => {
+          overscrollDownRef.current = 0;
+          setOverscrollHint(false);
+        }, 900);
+
+        const now = performance.now();
+        if (overscrollDownRef.current >= 140 && now - lastAutoAppendRef.current > 750) {
+          overscrollDownRef.current = 0;
+          setOverscrollHint(false);
+          lastAutoAppendRef.current = now;
+          suppressScrollSpyUntilRef.current = now + 400;
+          onAutoAppendPage();
+        }
+      },
+      [onAutoAppendPage]
+    );
+
     const fitWidth = useCallback(() => {
       const el = containerRef.current;
       if (!el) return;
@@ -208,8 +470,23 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       const nextZ = Math.max(0.3, Math.min(1.4, availW / page.width));
       updateZoom(nextZ);
       const offsetX = Math.max(16, (el.clientWidth - page.width * nextZ) / 2);
-      setPan({ x: offsetX, y: 20 });
-    }, [page.width, updateZoom]);
+      const targetY = 24 - activeTop * nextZ;
+      setPan({ x: offsetX, y: targetY });
+    }, [activeTop, page.width, updateZoom]);
+
+    // Scroll cleanly to a specific page ONLY on explicit navigation (<, >, typed page + Enter, sidebar click, + Trang mới)
+    const lastHandledScrollSeqRef = useRef<number>(0);
+    useEffect(() => {
+      if (!scrollRequest || scrollRequest.seq === 0) return;
+      if (scrollRequest.seq === lastHandledScrollSeqRef.current) return;
+      const target = pageLayouts.find((l) => l.page.id === scrollRequest.pageId);
+      if (!target) return;
+      lastHandledScrollSeqRef.current = scrollRequest.seq;
+      suppressScrollSpyUntilRef.current = performance.now() + 350;
+      const z = zoomRef.current;
+      const targetPanY = 24 - target.top * z;
+      setPan((prev) => ({ x: prev.x, y: targetPanY }));
+    }, [scrollRequest, pageLayouts]);
 
     // Copy selected strokes + objects to App clipboard
     const copySelected = useCallback(() => {
@@ -316,18 +593,24 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       [fitWidth, page, pasteFromClipboard, updateZoom, zoom]
     );
 
-    // Fit width on page change
+    // Fit width ONLY on notebook switch / initial mount (NOT when scrolling between pages!)
+    useEffect(() => {
+      fitWidth();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [notebookId]);
+
+    // Clear selection when switching active page (without jumping scroll!)
     const prevPageIdRef = useRef(page.id);
     const prevObjectIdsRef = useRef<Set<string>>(new Set(page.objects.map((o) => o.id)));
 
     useEffect(() => {
-      fitWidth();
-      setSelectedStrokeIds(new Set());
-      setSelectedObjectIds(new Set());
-      prevPageIdRef.current = page.id;
-      prevObjectIdsRef.current = new Set(page.objects.map((o) => o.id));
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [page.id]);
+      if (prevPageIdRef.current !== page.id) {
+        setSelectedStrokeIds(new Set());
+        setSelectedObjectIds(new Set());
+        prevPageIdRef.current = page.id;
+        prevObjectIdsRef.current = new Set(page.objects.map((o) => o.id));
+      }
+    }, [page.id, page.objects]);
 
     // Auto-select any newly added object (Ctrl+V, Drag&Drop, Chèn ảnh, PDF/Word Crop, 3D, Graph, BBT)
     useEffect(() => {
@@ -399,7 +682,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       };
     }, [copySelected, deleteSelected, editingTextId, selectedObjectIds.size, selectedStrokeIds.size]);
 
-    // Ctrl+V: Paste OS image screenshot OR internal copied selection
+    // Ctrl+V: Paste OS image screenshot OR internal copied selection right into visible part of active page
     useEffect(() => {
       const onPaste = (e: ClipboardEvent) => {
         if (editingTextId) return;
@@ -419,13 +702,19 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
                 img.onload = () => {
                   const maxW = 620;
                   const ratio = Math.min(1, maxW / img.width);
+                  const w = Math.round(img.width * ratio);
+                  const h = Math.round(img.height * ratio);
+                  const visibleLocalY = Math.max(
+                    60,
+                    Math.min(page.height - h - 40, Math.round(-panRef.current.y / zoomRef.current - activeTop + 90))
+                  );
                   const newObj: CanvasObject = {
                     id: uid('obj'),
                     type: 'image',
                     x: 160,
-                    y: 160,
-                    width: Math.round(img.width * ratio),
-                    height: Math.round(img.height * ratio),
+                    y: visibleLocalY,
+                    width: w,
+                    height: h,
                     src: dataUrl,
                     caption: 'Ảnh dán (Ctrl+V)',
                   };
@@ -449,9 +738,9 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       };
       window.addEventListener('paste', onPaste);
       return () => window.removeEventListener('paste', onPaste);
-    }, [editingTextId, onChangeObjects, pasteFromClipboard]);
+    }, [activeTop, editingTextId, onChangeObjects, page.height, pasteFromClipboard]);
 
-    // Render Background Canvas (Paper template + optional PDF background image)
+    // Render Active Background Canvas (Paper template + optional PDF background image)
     useEffect(() => {
       const canvas = bgCanvasRef.current;
       if (!canvas) return;
@@ -463,18 +752,23 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       renderPaperTemplate(ctx, page.template, page.width, page.height);
 
       if (page.backgroundImage) {
+        let cancelled = false;
         const img = new Image();
         img.onload = () => {
+          if (cancelled) return;
           const ratio = Math.min(page.width / img.width, page.height / img.height);
           const w = img.width * ratio;
           const h = img.height * ratio;
           ctx.drawImage(img, (page.width - w) / 2, (page.height - h) / 2, w, h);
         };
         img.src = page.backgroundImage;
+        return () => {
+          cancelled = true;
+        };
       }
-    }, [page.template, page.width, page.height, page.backgroundImage]);
+    }, [page.id, page.template, page.width, page.height, page.backgroundImage]);
 
-    // Render Committed Ink Canvas
+    // Render Active Committed Ink Canvas
     useEffect(() => {
       const canvas = inkCanvasRef.current;
       if (!canvas) return;
@@ -488,7 +782,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       for (const stroke of page.strokes) {
         renderStroke(ctx, stroke, selectedStrokeIds.has(stroke.id));
       }
-    }, [page.strokes, page.width, page.height, selectedStrokeIds]);
+    }, [page.id, page.strokes, page.width, page.height, selectedStrokeIds]);
 
     // Helper: draw active live layer (active stroke, Snipping-Tool marquee rectangle, laser trail)
     const redrawLiveLayer = useCallback(() => {
@@ -523,7 +817,6 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         ctx.setLineDash([7, 5]);
         ctx.strokeRect(rx, ry, rw, rh);
 
-        // Tiny crisp corner dots
         ctx.setLineDash([]);
         ctx.fillStyle = '#2563eb';
         for (const [cx, cy] of [
@@ -594,10 +887,11 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
     useEffect(() => {
       return () => {
         if (laserRafRef.current !== null) cancelAnimationFrame(laserRafRef.current);
+        if (overscrollResetTimerRef.current) clearTimeout(overscrollResetTimerRef.current);
       };
     }, []);
 
-    const clientToPage = useCallback(
+    const clientToWorld = useCallback(
       (clientX: number, clientY: number) => {
         const el = containerRef.current;
         if (!el) return { x: 0, y: 0 };
@@ -608,6 +902,17 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         };
       },
       [pan.x, pan.y, zoom]
+    );
+
+    const clientToPage = useCallback(
+      (clientX: number, clientY: number, pageTopOverride?: number) => {
+        const world = clientToWorld(clientX, clientY);
+        return {
+          x: world.x,
+          y: world.y - (pageTopOverride ?? activeTop),
+        };
+      },
+      [activeTop, clientToWorld]
     );
 
     const snapToRuler = useCallback(
@@ -643,23 +948,35 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
           const my = e.clientY - rect.top;
           const nextZoom = Math.max(0.25, Math.min(3.5, zoom * factor));
           const ratio = nextZoom / zoom;
+          const nextPanY = my - (my - pan.y) * ratio;
           setPan({
             x: mx - (mx - pan.x) * ratio,
-            y: my - (my - pan.y) * ratio,
+            y: nextPanY,
           });
           updateZoom(nextZoom);
+          syncActivePageFromPan(nextPanY, nextZoom);
         } else {
+          const rawNextY = pan.y - e.deltaY;
+          const { y: clampedY, minPanY } = clampPanY(rawNextY, zoom);
           setPan((prev) => ({
             x: prev.x - e.deltaX,
-            y: prev.y - e.deltaY,
+            y: clampedY,
           }));
+          syncActivePageFromPan(clampedY, zoom);
+
+          // At bottom of last page: keep scrolling down -> auto-create a fresh blank page!
+          if (e.deltaY > 0 && pan.y <= minPanY + 14) {
+            triggerAutoAppendIfOverscrolled(e.deltaY);
+          } else if (e.deltaY < 0) {
+            triggerAutoAppendIfOverscrolled(-1);
+          }
         }
       },
-      [pan.x, pan.y, updateZoom, zoom]
+      [clampPanY, pan.x, pan.y, syncActivePageFromPan, triggerAutoAppendIfOverscrolled, updateZoom, zoom]
     );
 
     // Unified bounding box across ALL selected strokes AND ALL selected objects
-    const selectedBounds = React.useMemo<RectBox | null>(() => {
+    const selectedBounds = useMemo<RectBox | null>(() => {
       if (selectedStrokeIds.size === 0 && selectedObjectIds.size === 0) return null;
       let minX = Infinity;
       let minY = Infinity;
@@ -709,12 +1026,14 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
 
       const nextObjects = currentObjectsRef.current.map((o) => {
         if (!selectedObjectIds.has(o.id)) return o;
+        const nx = cx + (o.x - cx) * factor;
+        const ny = cy + (o.y - cy) * factor;
         return {
           ...o,
-          x: Math.round(cx + (o.x - cx) * factor),
-          y: Math.round(cy + (o.y - cy) * factor),
-          width: Math.max(40, Math.round(o.width * factor)),
-          height: Math.max(28, Math.round(o.height * factor)),
+          x: Math.round(nx),
+          y: Math.round(ny),
+          width: Math.max(36, Math.round(o.width * factor)),
+          height: Math.max(24, Math.round(o.height * factor)),
           fontSize: o.fontSize ? Math.max(10, Math.min(96, Math.round(o.fontSize * factor))) : undefined,
         };
       });
@@ -722,12 +1041,12 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       onChangePageContent(nextStrokes, nextObjects, true);
     };
 
-    // Start dragging the entire unified selection box (moves strokes + objects together!)
+    // Drag to move unified selection box (strokes + objects)
     const startSelectionMove = (e: React.PointerEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (e.button !== 0 && e.pointerType === 'mouse') return;
-      const startPagePt = clientToPage(e.clientX, e.clientY);
+      const startX = e.clientX;
+      const startY = e.clientY;
       const origStrokes = currentStrokesRef.current;
       const origObjects = currentObjectsRef.current;
       let latestStrokes = origStrokes;
@@ -735,10 +1054,9 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       let moved = false;
 
       const onMove = (ev: PointerEvent) => {
-        const currPt = clientToPage(ev.clientX, ev.clientY);
-        const dx = currPt.x - startPagePt.x;
-        const dy = currPt.y - startPagePt.y;
-        if (Math.hypot(dx, dy) < 1) return;
+        const dx = (ev.clientX - startX) / zoom;
+        const dy = (ev.clientY - startY) / zoom;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
         moved = true;
 
         latestStrokes = origStrokes.map((s) =>
@@ -766,16 +1084,18 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       window.addEventListener('pointerup', onUp);
     };
 
-    // Start resizing the entire unified selection box from any of the 4 corners!
+    // Drag 4 corner handles to resize/scale unified selection box smoothly
     const startSelectionResize = (e: React.PointerEvent, corner: ResizeCorner) => {
       e.preventDefault();
       e.stopPropagation();
       if (!selectedBounds) return;
-      const origBounds = { ...selectedBounds };
-      const origW = Math.max(24, origBounds.maxX - origBounds.minX);
-      const origH = Math.max(24, origBounds.maxY - origBounds.minY);
-      const anchorX = corner === 'se' || corner === 'ne' ? origBounds.minX : origBounds.maxX;
-      const anchorY = corner === 'se' || corner === 'sw' ? origBounds.minY : origBounds.maxY;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const origBox = { ...selectedBounds };
+      const origW = Math.max(24, origBox.maxX - origBox.minX);
+      const origH = Math.max(24, origBox.maxY - origBox.minY);
+      const anchorX = corner === 'nw' || corner === 'sw' ? origBox.maxX : origBox.minX;
+      const anchorY = corner === 'nw' || corner === 'ne' ? origBox.maxY : origBox.minY;
 
       const origStrokes = currentStrokesRef.current;
       const origObjects = currentObjectsRef.current;
@@ -784,17 +1104,16 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       let changed = false;
 
       const onMove = (ev: PointerEvent) => {
-        const pt = clientToPage(ev.clientX, ev.clientY);
-        const rawW = corner === 'se' || corner === 'ne' ? pt.x - anchorX : anchorX - pt.x;
-        const rawH = corner === 'se' || corner === 'sw' ? pt.y - anchorY : anchorY - pt.y;
-        const targetW = Math.max(28, rawW);
-        const targetH = Math.max(28, rawH);
+        const dx = (ev.clientX - startX) / zoom;
+        const dy = (ev.clientY - startY) / zoom;
 
-        let sx = targetW / origW;
-        let sy = targetH / origH;
-        // Keep proportional aspect ratio when holding Shift (or when objects include 3D/images for cleaner scaling if desired)
-        if (ev.shiftKey) {
-          const uniform = Math.max(sx, sy);
+        const signX = corner === 'ne' || corner === 'se' ? 1 : -1;
+        const signY = corner === 'sw' || corner === 'se' ? 1 : -1;
+        let sx = Math.max(0.15, (origW + signX * dx) / origW);
+        let sy = Math.max(0.15, (origH + signY * dy) / origH);
+
+        if (ev.shiftKey || (selectedObjectIds.size === 1 && selectedStrokeIds.size === 0)) {
+          const uniform = Math.max(0.15, (sx + sy) / 2);
           sx = uniform;
           sy = uniform;
         }
@@ -840,6 +1159,19 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     };
+
+    // Find which stacked page a world Y coordinate falls inside
+    const findLayoutAtWorldY = useCallback(
+      (worldY: number) => {
+        for (const l of pageLayouts) {
+          if (worldY >= l.top - 24 && worldY <= l.bottom + 24) {
+            return l;
+          }
+        }
+        return activeLayout;
+      },
+      [activeLayout, pageLayouts]
+    );
 
     // Pointer handlers on the drawing stage
     const handlePointerDown = (e: React.PointerEvent) => {
@@ -891,18 +1223,38 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
 
       if (e.button !== 0 && e.pointerType === 'mouse') return;
 
-      const rawPt = clientToPage(e.clientX, e.clientY);
-      if (rawPt.x < -60 || rawPt.y < -60 || rawPt.x > page.width + 60 || rawPt.y > page.height + 60) {
+      const worldPt = clientToWorld(e.clientX, e.clientY);
+      const hitLayout = findLayoutAtWorldY(worldPt.y);
+      if (!hitLayout) return;
+
+      const targetPage = hitLayout.page;
+      const rawPt = {
+        x: worldPt.x,
+        y: worldPt.y - hitLayout.top,
+      };
+      if (rawPt.x < -60 || rawPt.y < -60 || rawPt.x > targetPage.width + 60 || rawPt.y > targetPage.height + 60) {
         return;
       }
+
+      // If user touches/clicks directly on another visible page, switch active page seamlessly!
+      if (targetPage.id !== page.id) {
+        suppressScrollSpyUntilRef.current = performance.now() + 250;
+        onSelectPage(targetPage.id);
+      }
+      drawingTargetRef.current = {
+        pageId: targetPage.id,
+        top: hitLayout.top,
+        strokes: targetPage.strokes,
+        objects: targetPage.objects,
+      };
 
       // Text tool: click anywhere to spawn a LaTeX-capable text box
       if (tool === 'text') {
         const newObj: CanvasObject = {
           id: uid('obj'),
           type: 'text',
-          x: Math.max(20, Math.min(page.width - 340, rawPt.x)),
-          y: Math.max(20, Math.min(page.height - 120, rawPt.y)),
+          x: Math.max(20, Math.min(targetPage.width - 340, rawPt.x)),
+          y: Math.max(20, Math.min(targetPage.height - 120, rawPt.y)),
           width: 340,
           height: 96,
           text: 'Công thức: $x = \\frac{-b \\pm \\sqrt{\\Delta}}{2a}$',
@@ -910,7 +1262,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
           textColor: color,
           bgColor: 'transparent',
         };
-        onChangeObjects([...currentObjectsRef.current, newObj], true);
+        onChangeObjects([...targetPage.objects, newObj], true, targetPage.id);
         setSelectedStrokeIds(new Set());
         setSelectedObjectIds(new Set([newObj.id]));
         setEditingTextId(newObj.id);
@@ -937,10 +1289,13 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       if (tool === 'eraser-stroke' || tool === 'eraser-area') {
         erasedAnyRef.current = false;
         const radius = tool === 'eraser-area' ? Math.max(18, size * 4) : Math.max(12, size * 2.5);
-        const filtered = currentStrokesRef.current.filter((s) => !hitTestStroke(s, rawPt.x, rawPt.y, radius));
-        if (filtered.length !== currentStrokesRef.current.length) {
+        const filtered = drawingTargetRef.current.strokes.filter(
+          (s) => !hitTestStroke(s, rawPt.x, rawPt.y, radius)
+        );
+        if (filtered.length !== drawingTargetRef.current.strokes.length) {
           erasedAnyRef.current = true;
-          onChangeStrokes(filtered, false);
+          drawingTargetRef.current.strokes = filtered;
+          onChangeStrokes(filtered, false, targetPage.id);
         }
         return;
       }
@@ -998,10 +1353,13 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
               const rect = el.getBoundingClientRect();
               const rx = st.initMidX - rect.left;
               const ry = st.initMidY - rect.top;
+              const nextPanY = midY - rect.top - (ry - st.initPanY) * ratio;
+              const { y: clampedY } = clampPanY(nextPanY, nextZ);
               setPan({
                 x: midX - rect.left - (rx - st.initPanX) * ratio,
-                y: midY - rect.top - (ry - st.initPanY) * ratio,
+                y: clampedY,
               });
+              syncActivePageFromPan(clampedY, nextZ);
             }
             updateZoom(nextZ);
           }
@@ -1012,13 +1370,20 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       if (panDragRef.current) {
         const dx = e.clientX - panDragRef.current.startX;
         const dy = e.clientY - panDragRef.current.startY;
-        setPan({ x: panDragRef.current.origX + dx, y: panDragRef.current.origY + dy });
+        const rawNextY = panDragRef.current.origY + dy;
+        const { y: clampedY, minPanY } = clampPanY(rawNextY, zoom);
+        setPan({ x: panDragRef.current.origX + dx, y: clampedY });
+        syncActivePageFromPan(clampedY, zoom);
+        if (rawNextY < minPanY - 110) {
+          triggerAutoAppendIfOverscrolled(160);
+        }
         return;
       }
 
       if (activePointerIdRef.current !== e.pointerId) return;
 
-      const rawPt = clientToPage(e.clientX, e.clientY);
+      const dtTarget = drawingTargetRef.current;
+      const rawPt = clientToPage(e.clientX, e.clientY, dtTarget.top);
 
       if (tool === 'laser') {
         laserPointsRef.current.push({
@@ -1033,10 +1398,11 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
 
       if (tool === 'eraser-stroke' || tool === 'eraser-area') {
         const radius = tool === 'eraser-area' ? Math.max(18, size * 4) : Math.max(12, size * 2.5);
-        const filtered = currentStrokesRef.current.filter((s) => !hitTestStroke(s, rawPt.x, rawPt.y, radius));
-        if (filtered.length !== currentStrokesRef.current.length) {
+        const filtered = dtTarget.strokes.filter((s) => !hitTestStroke(s, rawPt.x, rawPt.y, radius));
+        if (filtered.length !== dtTarget.strokes.length) {
           erasedAnyRef.current = true;
-          onChangeStrokes(filtered, false);
+          dtTarget.strokes = filtered;
+          onChangeStrokes(filtered, false, dtTarget.pageId);
         }
         return;
       }
@@ -1085,7 +1451,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       const nativeEvt = e.nativeEvent as PointerEvent;
       const coalesced = nativeEvt.getCoalescedEvents ? nativeEvt.getCoalescedEvents() : [nativeEvt];
       for (const ce of coalesced) {
-        const pt = snapToRuler(clientToPage(ce.clientX, ce.clientY));
+        const pt = snapToRuler(clientToPage(ce.clientX, ce.clientY, dtTarget.top));
         const last = stroke.points[stroke.points.length - 1];
         const dist = Math.hypot(pt.x - last.x, pt.y - last.y);
         if (dist < 1.3) continue;
@@ -1124,9 +1490,11 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       if (activePointerIdRef.current !== e.pointerId) return;
       activePointerIdRef.current = null;
 
+      const dtTarget = drawingTargetRef.current;
+
       if (tool === 'eraser-stroke' || tool === 'eraser-area') {
         if (erasedAnyRef.current) {
-          onChangeStrokes(currentStrokesRef.current, true);
+          onChangeStrokes(dtTarget.strokes, true, dtTarget.pageId);
           erasedAnyRef.current = false;
         }
         return;
@@ -1145,20 +1513,17 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         const hitObjects = new Set<string>();
 
         if (w < 6 && h < 6) {
-          // Single click: select topmost stroke or object at click point
           const cx = m.x1;
           const cy = m.y1;
-          // Check strokes top-down first
-          for (let i = currentStrokesRef.current.length - 1; i >= 0; i--) {
-            if (hitTestStroke(currentStrokesRef.current[i], cx, cy, 12)) {
-              hitStrokes.add(currentStrokesRef.current[i].id);
+          for (let i = dtTarget.strokes.length - 1; i >= 0; i--) {
+            if (hitTestStroke(dtTarget.strokes[i], cx, cy, 12)) {
+              hitStrokes.add(dtTarget.strokes[i].id);
               break;
             }
           }
-          // If no stroke hit, check objects top-down
           if (hitStrokes.size === 0) {
-            for (let i = currentObjectsRef.current.length - 1; i >= 0; i--) {
-              const o = currentObjectsRef.current[i];
+            for (let i = dtTarget.objects.length - 1; i >= 0; i--) {
+              const o = dtTarget.objects[i];
               if (cx >= o.x && cx <= o.x + o.width && cy >= o.y && cy <= o.y + o.height) {
                 hitObjects.add(o.id);
                 break;
@@ -1166,20 +1531,19 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
             }
           }
         } else {
-          // Rectangular marquee: select all overlapping strokes & objects
           const selRect: RectBox = {
             minX: Math.min(m.x1, m.x2),
             minY: Math.min(m.y1, m.y2),
             maxX: Math.max(m.x1, m.x2),
             maxY: Math.max(m.y1, m.y2),
           };
-          for (const s of currentStrokesRef.current) {
+          for (const s of dtTarget.strokes) {
             const sb = getStrokeBounds(s);
             if (sb && rectsOverlap(selRect, sb)) {
               hitStrokes.add(s.id);
             }
           }
-          for (const o of currentObjectsRef.current) {
+          for (const o of dtTarget.objects) {
             const ob: RectBox = { minX: o.x, minY: o.y, maxX: o.x + o.width, maxY: o.y + o.height };
             if (rectsOverlap(selRect, ob)) {
               hitObjects.add(o.id);
@@ -1196,7 +1560,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         const finished = activeStrokeRef.current;
         activeStrokeRef.current = null;
         redrawLiveLayer();
-        onChangeStrokes([...currentStrokesRef.current, finished], true);
+        onChangeStrokes([...dtTarget.strokes, finished], true, dtTarget.pageId);
       }
     };
 
@@ -1290,7 +1654,7 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       onChangeStrokes(next, true);
     };
 
-    // Drag & Drop external image files directly onto whiteboard
+    // Drag & Drop external image files directly onto any visible whiteboard page
     const handleDragOver = (e: React.DragEvent) => {
       if (Array.from(e.dataTransfer.types).includes('Files')) {
         e.preventDefault();
@@ -1302,7 +1666,14 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       const files = Array.from(e.dataTransfer.files || []).filter((f) => f.type.startsWith('image/'));
       if (files.length === 0) return;
       e.preventDefault();
-      const dropPt = clientToPage(e.clientX, e.clientY);
+      const worldPt = clientToWorld(e.clientX, e.clientY);
+      const hitLayout = findLayoutAtWorldY(worldPt.y);
+      const targetPage = hitLayout?.page ?? page;
+      const dropPt = { x: worldPt.x, y: worldPt.y - (hitLayout?.top ?? activeTop) };
+      if (targetPage.id !== page.id) {
+        onSelectPage(targetPage.id);
+      }
+
       const file = files[0];
       const reader = new FileReader();
       reader.onload = () => {
@@ -1316,14 +1687,14 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
           const newObj: CanvasObject = {
             id: uid('obj'),
             type: 'image',
-            x: Math.max(20, Math.min(page.width - w - 20, Math.round(dropPt.x - w / 2))),
-            y: Math.max(20, Math.min(page.height - h - 20, Math.round(dropPt.y - h / 2))),
+            x: Math.max(20, Math.min(targetPage.width - w - 20, Math.round(dropPt.x - w / 2))),
+            y: Math.max(20, Math.min(targetPage.height - h - 20, Math.round(dropPt.y - h / 2))),
             width: w,
             height: h,
             src: dataUrl,
             caption: file.name || 'Ảnh kéo thả',
           };
-          onChangeObjects([...currentObjectsRef.current, newObj], true);
+          onChangeObjects([...targetPage.objects, newObj], true, targetPage.id);
           setSelectedStrokeIds(new Set());
           setSelectedObjectIds(new Set([newObj.id]));
           onNotify?.('Đã chèn ảnh! Kéo khung để di chuyển hoặc kéo 4 góc để phóng to/thu nhỏ.');
@@ -1346,8 +1717,6 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         ? 'cursor-text'
         : 'cursor-pen';
 
-    // In 'lasso' mode, marquee selection handles selecting/moving/resizing objects via the unified box,
-    // while 'hand' and 'text' allow clicking objects directly.
     const allowDirectObjectDrag = tool === 'hand' || tool === 'text';
     const hasClipboard = Boolean(clipboard && (clipboard.strokes.length > 0 || clipboard.objects.length > 0));
 
@@ -1363,348 +1732,394 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
+        {/* Continuous multi-page vertical world */}
         <div
-          className="page-sheet"
+          className="pages-stack-world"
           style={{
             width: page.width,
-            height: page.height,
+            height: totalWorldHeight + 120,
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             transformOrigin: '0 0',
           }}
         >
-          {/* Layer 1: Paper Template & PDF Background */}
-          <canvas
-            ref={bgCanvasRef}
-            className="sheet-canvas"
-            style={{ width: page.width, height: page.height }}
-          />
+          {/* Non-active pages rendered seamlessly above and below */}
+          {pageLayouts.map((layout) => {
+            if (layout.page.id === page.id) return null;
+            const screenTop = pan.y + layout.top * zoom;
+            const screenBottom = pan.y + layout.bottom * zoom;
+            const isNearView = screenBottom >= -650 && screenTop <= containerHeight + 650;
+            return (
+              <PagePreviewSheet
+                key={layout.page.id}
+                page={layout.page}
+                pageNumber={layout.index + 1}
+                top={layout.top}
+                isNearView={isNearView}
+              />
+            );
+          })}
 
-          {/* Layer 2: Embedded Objects (PDF Crops, Images, 3D, Graphs, Variation Tables, Text/LaTeX) */}
-          <div className="sheet-objects-layer">
-            {page.objects.map((obj) => {
-              const isSelected = selectedObjectIds.has(obj.id);
-              return (
-                <div
-                  key={obj.id}
-                  className={`canvas-obj ${isSelected ? 'selected' : ''} ${
-                    allowDirectObjectDrag ? 'interactive' : ''
-                  }`}
-                  style={{
-                    left: obj.x,
-                    top: obj.y,
-                    width: obj.width,
-                    height: obj.height,
-                  }}
-                  onPointerDown={(e) => {
-                    if (allowDirectObjectDrag) {
-                      startObjectDrag(e, obj, 'move');
-                    }
-                  }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    if (obj.type === 'text') {
-                      setEditingTextId(obj.id);
-                    } else if (obj.type === 'geometry3d' || obj.type === 'graph' || obj.type === 'variation') {
-                      onEditObject(obj);
-                    }
-                  }}
-                >
-                  {obj.type === 'text' ? (
-                    editingTextId === obj.id ? (
-                      <textarea
-                        data-obj-control="true"
-                        autoFocus
-                        className="obj-text-editor"
-                        style={{ fontSize: obj.fontSize ?? 20, color: obj.textColor ?? '#0f172a' }}
-                        value={obj.text ?? ''}
-                        placeholder="Nhập văn bản hoặc công thức LaTeX trong $...$"
-                        onChange={(e) => {
-                          onChangeObjects(
-                            currentObjectsRef.current.map((o) =>
-                              o.id === obj.id ? { ...o, text: e.target.value } : o
-                            ),
-                            false
-                          );
-                        }}
-                        onBlur={() => {
-                          setEditingTextId(null);
-                          onChangeObjects(currentObjectsRef.current, true);
-                        }}
-                      />
+          {/* Active Interactive Page Sheet */}
+          <div
+            className="page-sheet active-sheet"
+            data-board-page-id={page.id}
+            style={{
+              width: page.width,
+              height: page.height,
+              top: activeTop,
+              left: 0,
+            }}
+          >
+            <div className="board-page-tag active">Trang {activePageIndex + 1}</div>
+
+            {/* Layer 1: Paper Template & PDF Background */}
+            <canvas
+              ref={bgCanvasRef}
+              className="sheet-canvas"
+              style={{ width: page.width, height: page.height }}
+            />
+
+            {/* Layer 2: Embedded Objects (PDF Crops, Images, 3D, Graphs, Variation Tables, Text/LaTeX) */}
+            <div className="sheet-objects-layer">
+              {page.objects.map((obj) => {
+                const isSelected = selectedObjectIds.has(obj.id);
+                return (
+                  <div
+                    key={obj.id}
+                    className={`canvas-obj ${isSelected ? 'selected' : ''} ${
+                      allowDirectObjectDrag ? 'interactive' : ''
+                    }`}
+                    style={{
+                      left: obj.x,
+                      top: obj.y,
+                      width: obj.width,
+                      height: obj.height,
+                    }}
+                    onPointerDown={(e) => {
+                      if (allowDirectObjectDrag) {
+                        startObjectDrag(e, obj, 'move');
+                      }
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      if (obj.type === 'text') {
+                        setEditingTextId(obj.id);
+                      } else if (obj.type === 'geometry3d' || obj.type === 'graph' || obj.type === 'variation') {
+                        onEditObject(obj);
+                      }
+                    }}
+                  >
+                    {obj.type === 'text' ? (
+                      editingTextId === obj.id ? (
+                        <textarea
+                          data-obj-control="true"
+                          autoFocus
+                          className="obj-text-editor"
+                          style={{ fontSize: obj.fontSize ?? 20, color: obj.textColor ?? '#0f172a' }}
+                          value={obj.text ?? ''}
+                          placeholder="Nhập văn bản hoặc công thức LaTeX trong $...$"
+                          onChange={(e) => {
+                            onChangeObjects(
+                              currentObjectsRef.current.map((o) =>
+                                o.id === obj.id ? { ...o, text: e.target.value } : o
+                              ),
+                              false
+                            );
+                          }}
+                          onBlur={() => {
+                            setEditingTextId(null);
+                            onChangeObjects(currentObjectsRef.current, true);
+                          }}
+                        />
+                      ) : (
+                        <div
+                          className="obj-text-display"
+                          style={{
+                            fontSize: obj.fontSize ?? 20,
+                            color: obj.textColor ?? '#0f172a',
+                            background: obj.bgColor ?? 'transparent',
+                          }}
+                        >
+                          <MathText text={obj.text || ''} />
+                        </div>
+                      )
                     ) : (
-                      <div
-                        className="obj-text-display"
-                        style={{
-                          fontSize: obj.fontSize ?? 20,
-                          color: obj.textColor ?? '#0f172a',
-                          background: obj.bgColor ?? 'transparent',
-                        }}
-                      >
-                        <MathText text={obj.text || ''} />
-                      </div>
-                    )
-                  ) : (
-                    <img
-                      src={obj.src}
-                      alt={obj.caption || obj.type}
-                      className="obj-img"
-                      draggable={false}
-                    />
-                  )}
+                      <img
+                        src={obj.src}
+                        alt={obj.caption || obj.type}
+                        className="obj-img"
+                        draggable={false}
+                      />
+                    )}
 
-                  {/* Always-accessible subtle top move bar & bottom-right resize dot (even while holding Pen!) */}
-                  {!selectedBounds && (
-                    <>
-                      <div
-                        data-obj-control="true"
-                        className="obj-controls always-chip"
-                        onPointerDown={(e) => startObjectDrag(e, obj, 'move')}
-                      >
-                        <span className="obj-drag-chip" title="Kéo để di chuyển hoặc bấm để chọn khung phóng to/xóa">
-                          <Move size={13} />
-                          <span>
-                            {obj.type === 'geometry3d'
-                              ? '3D'
-                              : obj.type === 'graph'
-                              ? 'Đồ thị'
-                              : obj.type === 'variation'
-                              ? 'BBT'
-                              : obj.type === 'text'
-                              ? 'LaTeX'
-                              : obj.caption || 'Ảnh'}
+                    {/* Always-accessible subtle top move bar & bottom-right resize dot */}
+                    {!selectedBounds && (
+                      <>
+                        <div
+                          data-obj-control="true"
+                          className="obj-controls always-chip"
+                          onPointerDown={(e) => startObjectDrag(e, obj, 'move')}
+                        >
+                          <span className="obj-drag-chip" title="Kéo để di chuyển hoặc bấm để chọn khung phóng to/xóa">
+                            <Move size={13} />
+                            <span>
+                              {obj.type === 'geometry3d'
+                                ? '3D'
+                                : obj.type === 'graph'
+                                ? 'Đồ thị'
+                                : obj.type === 'variation'
+                                ? 'BBT'
+                                : obj.type === 'text'
+                                ? 'LaTeX'
+                                : obj.caption || 'Ảnh'}
+                            </span>
                           </span>
-                        </span>
-                        <div className="obj-control-btns">
-                          {(obj.type === 'geometry3d' ||
-                            obj.type === 'graph' ||
-                            obj.type === 'variation' ||
-                            obj.type === 'text') && (
+                          <div className="obj-control-btns">
+                            {(obj.type === 'geometry3d' ||
+                              obj.type === 'graph' ||
+                              obj.type === 'variation' ||
+                              obj.type === 'text') && (
+                              <button
+                                type="button"
+                                title="Chỉnh sửa"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (obj.type === 'text') setEditingTextId(obj.id);
+                                  else onEditObject(obj);
+                                }}
+                              >
+                                <Edit3 size={13} />
+                              </button>
+                            )}
                             <button
                               type="button"
-                              title="Chỉnh sửa"
+                              title="Sao chép"
                               onPointerDown={(e) => e.stopPropagation()}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                if (obj.type === 'text') setEditingTextId(obj.id);
-                                else onEditObject(obj);
+                                onCopyToClipboard({
+                                  strokes: [],
+                                  objects: [JSON.parse(JSON.stringify(obj))],
+                                });
                               }}
                             >
-                              <Edit3 size={13} />
+                              <Copy size={13} />
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            title="Sao chép"
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onCopyToClipboard({
-                                strokes: [],
-                                objects: [JSON.parse(JSON.stringify(obj))],
-                              });
-                            }}
-                          >
-                            <Copy size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="danger"
-                            title="Xóa"
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onChangeObjects(
-                                currentObjectsRef.current.filter((o) => o.id !== obj.id),
-                                true
-                              );
-                            }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
+                            <button
+                              type="button"
+                              className="danger"
+                              title="Xóa"
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onChangeObjects(
+                                  currentObjectsRef.current.filter((o) => o.id !== obj.id),
+                                  true
+                                );
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                      <div
-                        data-obj-control="true"
-                        className="obj-resize-handle always-visible"
-                        title="Kéo góc để phóng to / thu nhỏ ảnh"
-                        onPointerDown={(e) => startObjectDrag(e, obj, 'resize')}
-                      />
-                    </>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+                        <div
+                          data-obj-control="true"
+                          className="obj-resize-handle always-visible"
+                          title="Kéo góc để phóng to / thu nhỏ ảnh"
+                          onPointerDown={(e) => startObjectDrag(e, obj, 'resize')}
+                        />
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
 
-          {/* Layer 3: Committed Ink Strokes */}
-          <canvas
-            ref={inkCanvasRef}
-            className="sheet-canvas pointer-none"
-            style={{ width: page.width, height: page.height }}
-          />
+            {/* Layer 3: Committed Ink Strokes */}
+            <canvas
+              ref={inkCanvasRef}
+              className="sheet-canvas pointer-none"
+              style={{ width: page.width, height: page.height }}
+            />
 
-          {/* Layer 4: Live Drawing / Laser / Rectangular Marquee */}
-          <canvas
-            ref={liveCanvasRef}
-            className="sheet-canvas pointer-none"
-            style={{ width: page.width, height: page.height }}
-          />
+            {/* Layer 4: Live Drawing / Laser / Rectangular Marquee */}
+            <canvas
+              ref={liveCanvasRef}
+              className="sheet-canvas pointer-none"
+              style={{ width: page.width, height: page.height }}
+            />
 
-          {/* Unified Dashed Selection Box (Move, 4-Corner Resize, Copy, Paste, Scale +/-, Recolor, Delete) */}
-          {selectedBounds && (
-            <div
-              data-obj-control="true"
-              className="lasso-selection-box"
-              style={{
-                left: selectedBounds.minX,
-                top: selectedBounds.minY,
-                width: Math.max(24, selectedBounds.maxX - selectedBounds.minX),
-                height: Math.max(24, selectedBounds.maxY - selectedBounds.minY),
-              }}
-              onPointerDown={startSelectionMove}
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                if (selectedObjectIds.size === 1 && selectedStrokeIds.size === 0) {
-                  const id = Array.from(selectedObjectIds)[0];
-                  const obj = currentObjectsRef.current.find((o) => o.id === id);
-                  if (obj) {
-                    if (obj.type === 'text') setEditingTextId(obj.id);
-                    else if (obj.type === 'geometry3d' || obj.type === 'graph' || obj.type === 'variation') {
-                      onEditObject(obj);
+            {/* Unified Dashed Selection Box */}
+            {selectedBounds && (
+              <div
+                data-obj-control="true"
+                className="lasso-selection-box"
+                style={{
+                  left: selectedBounds.minX,
+                  top: selectedBounds.minY,
+                  width: Math.max(24, selectedBounds.maxX - selectedBounds.minX),
+                  height: Math.max(24, selectedBounds.maxY - selectedBounds.minY),
+                }}
+                onPointerDown={startSelectionMove}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (selectedObjectIds.size === 1 && selectedStrokeIds.size === 0) {
+                    const id = Array.from(selectedObjectIds)[0];
+                    const obj = currentObjectsRef.current.find((o) => o.id === id);
+                    if (obj) {
+                      if (obj.type === 'text') setEditingTextId(obj.id);
+                      else if (obj.type === 'geometry3d' || obj.type === 'graph' || obj.type === 'variation') {
+                        onEditObject(obj);
+                      }
                     }
                   }
-                }
-              }}
-            >
-              {/* 4 Corner Resize Handles */}
-              {(['nw', 'ne', 'sw', 'se'] as ResizeCorner[]).map((corner) => (
-                <div
-                  key={corner}
-                  data-obj-control="true"
-                  className={`selection-handle ${corner}`}
-                  title="Kéo góc để phóng to / thu nhỏ (giữ Shift để giữ tỉ lệ)"
-                  onPointerDown={(e) => startSelectionResize(e, corner)}
-                />
-              ))}
+                }}
+              >
+                {(['nw', 'ne', 'sw', 'se'] as ResizeCorner[]).map((corner) => (
+                  <div
+                    key={corner}
+                    data-obj-control="true"
+                    className={`selection-handle ${corner}`}
+                    title="Kéo góc để phóng to / thu nhỏ (giữ Shift để giữ tỉ lệ)"
+                    onPointerDown={(e) => startSelectionResize(e, corner)}
+                  />
+                ))}
 
-              {/* Floating Action Toolbar */}
-              <div className="lasso-toolbar" onPointerDown={(e) => e.stopPropagation()}>
-                <button type="button" onClick={() => copySelected()} title="Sao chép (Ctrl+C)">
-                  <Copy size={13} />
-                  <span>Copy</span>
-                </button>
-                {hasClipboard && (
-                  <button type="button" onClick={() => pasteFromClipboard()} title="Dán (Ctrl+V)">
-                    <ClipboardPaste size={13} />
-                    <span>Paste</span>
+                <div className="lasso-toolbar" onPointerDown={(e) => e.stopPropagation()}>
+                  <button type="button" onClick={() => copySelected()} title="Sao chép (Ctrl+C)">
+                    <Copy size={13} />
+                    <span>Copy</span>
                   </button>
-                )}
-                <div className="lasso-toolbar-divider" />
-                <button type="button" onClick={() => scaleSelectionBy(1.15)} title="Phóng to (+15%)">
-                  <ZoomIn size={13} />
-                </button>
-                <button type="button" onClick={() => scaleSelectionBy(0.87)} title="Thu nhỏ (-15%)">
-                  <ZoomOut size={13} />
-                </button>
+                  {hasClipboard && (
+                    <button type="button" onClick={() => pasteFromClipboard()} title="Dán (Ctrl+V)">
+                      <ClipboardPaste size={13} />
+                      <span>Paste</span>
+                    </button>
+                  )}
+                  <div className="lasso-toolbar-divider" />
+                  <button type="button" onClick={() => scaleSelectionBy(1.15)} title="Phóng to (+15%)">
+                    <ZoomIn size={13} />
+                  </button>
+                  <button type="button" onClick={() => scaleSelectionBy(0.87)} title="Thu nhỏ (-15%)">
+                    <ZoomOut size={13} />
+                  </button>
 
-                {selectedObjectIds.size === 1 && selectedStrokeIds.size === 0 && (
-                  (() => {
-                    const onlyId = Array.from(selectedObjectIds)[0];
-                    const onlyObj = currentObjectsRef.current.find((o) => o.id === onlyId);
-                    if (
-                      onlyObj &&
-                      (onlyObj.type === 'geometry3d' ||
-                        onlyObj.type === 'graph' ||
-                        onlyObj.type === 'variation' ||
-                        onlyObj.type === 'text')
-                    ) {
-                      return (
+                  {selectedObjectIds.size === 1 && selectedStrokeIds.size === 0 && (
+                    (() => {
+                      const onlyId = Array.from(selectedObjectIds)[0];
+                      const onlyObj = currentObjectsRef.current.find((o) => o.id === onlyId);
+                      if (
+                        onlyObj &&
+                        (onlyObj.type === 'geometry3d' ||
+                          onlyObj.type === 'graph' ||
+                          onlyObj.type === 'variation' ||
+                          onlyObj.type === 'text')
+                      ) {
+                        return (
+                          <button
+                            type="button"
+                            title="Chỉnh sửa đối tượng"
+                            onClick={() => {
+                              if (onlyObj.type === 'text') setEditingTextId(onlyObj.id);
+                              else onEditObject(onlyObj);
+                            }}
+                          >
+                            <Edit3 size={13} />
+                            <span>Sửa</span>
+                          </button>
+                        );
+                      }
+                      return null;
+                    })()
+                  )}
+
+                  {selectedStrokeIds.size > 0 && (
+                    <>
+                      <div className="lasso-toolbar-divider" />
+                      {QUICK_RECOLORS.map((c) => (
                         <button
+                          key={c}
                           type="button"
-                          title="Chỉnh sửa đối tượng"
-                          onClick={() => {
-                            if (onlyObj.type === 'text') setEditingTextId(onlyObj.id);
-                            else onEditObject(onlyObj);
-                          }}
-                        >
-                          <Edit3 size={13} />
-                          <span>Sửa</span>
-                        </button>
-                      );
-                    }
-                    return null;
-                  })()
-                )}
+                          className="lasso-color-dot"
+                          style={{ background: c }}
+                          title="Đổi màu nét chọn"
+                          onClick={() => recolorSelected(c)}
+                        />
+                      ))}
+                    </>
+                  )}
 
-                {selectedStrokeIds.size > 0 && (
-                  <>
-                    <div className="lasso-toolbar-divider" />
-                    {QUICK_RECOLORS.map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        className="lasso-color-dot"
-                        style={{ background: c }}
-                        title="Đổi màu nét chọn"
-                        onClick={() => recolorSelected(c)}
-                      />
-                    ))}
-                  </>
-                )}
+                  <div className="lasso-toolbar-divider" />
+                  <button type="button" className="danger" onClick={deleteSelected} title="Xóa đối tượng đã chọn (Delete)">
+                    <Trash2 size={13} />
+                    <span>Xóa</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="done-btn"
+                    onClick={() => {
+                      setSelectedStrokeIds(new Set());
+                      setSelectedObjectIds(new Set());
+                    }}
+                    title="Hoàn tất định vị để viết lên trên (Esc)"
+                  >
+                    <Check size={13} />
+                    <span>Xong</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
-                <div className="lasso-toolbar-divider" />
-                <button type="button" className="danger" onClick={deleteSelected} title="Xóa đối tượng đã chọn (Delete)">
-                  <Trash2 size={13} />
-                  <span>Xóa</span>
-                </button>
+            {/* Virtual Ruler */}
+            {showRuler && (
+              <div
+                data-ruler="true"
+                className="virtual-ruler"
+                style={{
+                  left: ruler.x,
+                  top: ruler.y,
+                  width: ruler.length,
+                  transform: `rotate(${ruler.angle}deg)`,
+                  transformOrigin: '0 0',
+                }}
+                onPointerDown={(e) => startRulerInteract(e, 'move')}
+              >
+                <div className="ruler-ticks">
+                  {Array.from({ length: 26 }).map((_, idx) => (
+                    <div key={idx} className={`ruler-tick ${idx % 5 === 0 ? 'major' : ''}`}>
+                      {idx % 5 === 0 && <span>{idx / 5}</span>}
+                    </div>
+                  ))}
+                </div>
+                <span className="ruler-angle-badge">{ruler.angle}°</span>
                 <button
                   type="button"
-                  className="done-btn"
-                  onClick={() => {
-                    setSelectedStrokeIds(new Set());
-                    setSelectedObjectIds(new Set());
-                  }}
-                  title="Hoàn tất định vị để viết lên trên (Esc)"
+                  className="ruler-rotate-btn"
+                  title="Kéo để xoay thước"
+                  onPointerDown={(e) => startRulerInteract(e, 'rotate')}
                 >
-                  <Check size={13} />
-                  <span>Xong</span>
+                  <RotateCw size={14} />
                 </button>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
-          {/* Virtual Ruler */}
-          {showRuler && (
-            <div
-              data-ruler="true"
-              className="virtual-ruler"
-              style={{
-                left: ruler.x,
-                top: ruler.y,
-                width: ruler.length,
-                transform: `rotate(${ruler.angle}deg)`,
-                transformOrigin: '0 0',
-              }}
-              onPointerDown={(e) => startRulerInteract(e, 'move')}
-            >
-              <div className="ruler-ticks">
-                {Array.from({ length: 26 }).map((_, idx) => (
-                  <div key={idx} className={`ruler-tick ${idx % 5 === 0 ? 'major' : ''}`}>
-                    {idx % 5 === 0 && <span>{idx / 5}</span>}
-                  </div>
-                ))}
-              </div>
-              <span className="ruler-angle-badge">{ruler.angle}°</span>
-              <button
-                type="button"
-                className="ruler-rotate-btn"
-                title="Kéo để xoay thước"
-                onPointerDown={(e) => startRulerInteract(e, 'rotate')}
-              >
-                <RotateCw size={14} />
-              </button>
-            </div>
-          )}
+          {/* Bottom Overscroll Cue: Scroll further or click to add a new blank page */}
+          <div
+            data-obj-control="true"
+            className={`board-append-cue ${overscrollHint ? 'active' : ''}`}
+            style={{ top: totalWorldHeight + 22, width: page.width }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => onAutoAppendPage()}
+          >
+            <Plus size={18} />
+            <span>
+              {overscrollHint
+                ? 'Đang kéo tiếp — thả nhẹ hoặc cuộn thêm 1 nhịp để tạo trang trắng mới...'
+                : 'Cuộn chuột tiếp xuống dưới (hoặc bấm vào đây) để tự động thêm trang trắng mới'}
+            </span>
+          </div>
         </div>
       </div>
     );
