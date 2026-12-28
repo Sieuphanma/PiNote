@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   ChevronLeft,
   ChevronRight,
@@ -214,6 +215,24 @@ export default function App() {
   const activeNotebook = notebooks.find((n) => n.id === activeNbId) ?? notebooks[0];
   const activePage: Page | undefined =
     activeNotebook?.pages.find((p) => p.id === activeNotebook.activePageId) ?? activeNotebook?.pages[0];
+
+  // Sync window title (Windows taskbar / Alt+Tab / macOS / browser tab) with current file or notebook
+  useEffect(() => {
+    const docName = activeNotebook?.pdfFileName?.trim();
+    const nbTitle = activeNotebook?.title?.trim();
+    let windowTitle = 'PiNote';
+    if (docName) {
+      windowTitle = `${docName} — PiNote`;
+    } else if (nbTitle && nbTitle !== 'Vở Toán học — PiNote') {
+      windowTitle = `${nbTitle} — PiNote`;
+    }
+    document.title = windowTitle;
+    if (isTauriDesktop()) {
+      getCurrentWindow()
+        .setTitle(windowTitle)
+        .catch((err) => console.warn('[PiNote Tauri] setTitle failed:', err));
+    }
+  }, [activeNotebook?.pdfFileName, activeNotebook?.title]);
 
   // Load linked PDF buffer from IndexedDB when switching notebooks
   useEffect(() => {

@@ -4,9 +4,9 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{Manager, State};
 #[cfg(target_os = "macos")]
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
 struct PendingOpenFile(Mutex<Option<PathBuf>>);
 
@@ -80,11 +80,23 @@ fn main() {
         .map(PathBuf::from)
         .find(|p| p.is_file() && is_supported_ext(p));
 
+    let initial_title = initial_file
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|name| format!("{} — PiNote", name));
+
     let app = tauri::Builder::default()
         .manage(PendingOpenFile(Mutex::new(initial_file)))
         .invoke_handler(tauri::generate_handler![take_pending_open_file])
         .build(tauri::generate_context!())
         .expect("error while building PiNote application");
+
+    if let Some(title) = initial_title {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.set_title(&title);
+        }
+    }
 
     app.run(|app_handle, event| {
         // Handle macOS "Open With -> PiNote" (both on launch and while already running)
@@ -96,6 +108,11 @@ fn main() {
                         if let Some(state) = app_handle.try_state::<PendingOpenFile>() {
                             if let Ok(mut guard) = state.0.lock() {
                                 *guard = Some(path.clone());
+                            }
+                        }
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let _ = win.set_title(&format!("{} — PiNote", name));
                             }
                         }
                         if let Some(payload) = read_file_payload(&path) {
