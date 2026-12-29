@@ -1,14 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   BookOpen,
   Copy,
-  Download,
   FileDown,
   FileImage,
-  FolderArchive,
   Plus,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
 import type { Notebook, Page } from '../types/note';
@@ -31,9 +28,6 @@ interface SidebarProps {
   onDeletePage: (pageId: string) => void;
   onExportPng: () => void;
   onExportPdf: () => void;
-  onBackupNotebook: () => void;
-  onBackupAll: () => void;
-  onImportBackup: (file: File) => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -52,15 +46,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onDeletePage,
   onExportPng,
   onExportPdf,
-  onBackupNotebook,
-  onBackupAll,
-  onImportBackup,
 }) => {
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newColor, setNewColor] = useState(NOTEBOOK_COLORS[0]);
   const [editingNbId, setEditingNbId] = useState<string | null>(null);
-  const importRef = useRef<HTMLInputElement>(null);
 
   if (!open) return null;
 
@@ -75,11 +65,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
     <aside className="sidebar-drawer">
       <div className="sidebar-brand">
         <div className="brand-logo">
-          <span className="brand-pi">π</span>
-          <div>
-            <strong>PiNote</strong>
-            <small>Offline STEM Whiteboard</small>
-          </div>
+          <span className="brand-pi" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path
+                d="M4.5 7.4C7.2 6.2 11.4 6 19.5 6.4"
+                stroke="#ffffff"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+              <path
+                d="M9.4 6.8L8 17.6"
+                stroke="#ffffff"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+              <path
+                d="M15.4 6.7C14.8 11.5 14.5 15.6 16.1 17.1C17.1 18 18.4 17.5 19.2 16.3"
+                stroke="#ffffff"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+            </svg>
+          </span>
+          <strong>PiNote</strong>
         </div>
         <button type="button" className="icon-btn-sm" onClick={onClose} title="Thu gọn thanh bên">
           <X size={17} />
@@ -249,10 +257,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Export & Portable Offline Backup */}
+      {/* Export */}
       <div className="sidebar-footer">
         <div className="sidebar-section-head" style={{ marginBottom: 6 }}>
-          <span>XUẤT FILE & SAO LƯU DI ĐỘNG</span>
+          <span>XUẤT FILE</span>
         </div>
         <div className="export-grid">
           <button type="button" className="btn-xs" onClick={onExportPng}>
@@ -261,32 +269,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button type="button" className="btn-xs" onClick={onExportPdf}>
             <FileDown size={13} /> Xuất PDF
           </button>
-          <button type="button" className="btn-xs" onClick={onBackupNotebook} title="Lưu vở này ra file .pinote">
-            <Download size={13} /> Lưu .pinote
-          </button>
-          <button type="button" className="btn-xs" onClick={onBackupAll} title="Sao lưu toàn bộ thư viện">
-            <FolderArchive size={13} /> Lưu tất cả
-          </button>
         </div>
-        <button
-          type="button"
-          className="btn-xs full-width"
-          style={{ marginTop: 6, justifyContent: 'center' }}
-          onClick={() => importRef.current?.click()}
-        >
-          <Upload size={13} /> Khôi phục / Mở file .pinote
-        </button>
-        <input
-          ref={importRef}
-          type="file"
-          accept=".pinote,application/json"
-          hidden
-          onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) onImportBackup(f);
-            e.target.value = '';
-          }}
-        />
       </div>
     </aside>
   );

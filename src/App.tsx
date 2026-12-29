@@ -28,7 +28,6 @@ import {
   createBlankPage,
   createNewNotebook,
   deleteNotebookById,
-  downloadPinoteBackup,
   loadPdfFile,
   loadSettings,
   parsePinoteBackup,
@@ -680,11 +679,6 @@ export default function App() {
     showToast('Đã cắt câu hỏi & dán sang bảng viết!');
   };
 
-  const handleUsePdfPageAsBackground = (dataUrl: string) => {
-    commitPageChange({ backgroundImage: dataUrl, template: 'blank' }, false);
-    showToast('Đã đặt trang tài liệu làm nền trang viết!');
-  };
-
   // Insert 3D / Graph / Variation objects
   const handleInsert3D = (geoData: Geometry3DData, dataUrl: string) => {
     const editing = geoModal.editingObj;
@@ -773,21 +767,6 @@ export default function App() {
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
-  };
-
-  // Backup / Import handlers
-  const handleImportBackup = async (file: File) => {
-    try {
-      const imported = await parsePinoteBackup(file);
-      for (const nb of imported) {
-        await saveNotebook(nb);
-      }
-      setNotebooks((prev) => [...imported, ...prev]);
-      if (imported[0]) handleSelectNotebook(imported[0].id);
-      showToast(`Đã khôi phục ${imported.length} vở từ file .pinote!`);
-    } catch (err) {
-      showToast((err as Error).message || 'Lỗi khi nhập file .pinote');
-    }
   };
 
   const activePageIdx = activeNotebook?.pages.findIndex((p) => p.id === activePage?.id) ?? 0;
@@ -907,15 +886,6 @@ export default function App() {
               await exportNotebookAsPdf(activeNotebook);
               showToast('Đã xuất file PDF thành công!');
             }}
-            onBackupNotebook={() => {
-              downloadPinoteBackup([activeNotebook], activeNotebook.title);
-              showToast('Đã tải file sao lưu .pinote');
-            }}
-            onBackupAll={() => {
-              downloadPinoteBackup(notebooks, `PiNote-ThuVien-${new Date().toISOString().slice(0, 10)}`);
-              showToast('Đã sao lưu toàn bộ thư viện .pinote');
-            }}
-            onImportBackup={handleImportBackup}
           />
         )}
 
@@ -932,13 +902,19 @@ export default function App() {
                 palmRejection={settings.palmRejection}
                 pressureSensitivity={settings.pressureSensitivity}
                 docStrokes={activeNotebook.docStrokes ?? {}}
+                clipboard={clipboard}
+                onCopyToClipboard={(data) => {
+                  setClipboard(data);
+                  const total = data.strokes.length + data.objects.length;
+                  showToast(`Đã sao chép ${total} thành phần`);
+                }}
+                onNotify={showToast}
                 onChangeDocStrokes={handleDocStrokesChange}
                 onSelectTool={setTool}
                 onUndo={handleUndo}
                 onRedo={handleRedo}
                 onUploadPdf={handleUploadPdf}
                 onCropToBoard={handleCropPdfToBoard}
-                onUsePageAsBackground={handleUsePdfPageAsBackground}
                 onClose={() => setPdfOpen(false)}
               />
             </div>

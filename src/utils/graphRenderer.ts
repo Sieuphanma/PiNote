@@ -3,10 +3,7 @@ import { compileMathExpr, numericalDerivative, numericalIntegral } from './mathP
 
 export function createDefaultGraphData(): GraphData {
   return {
-    functions: [
-      { id: 'f1', expr: 'x^3 - 3x + 1', color: '#2563eb', visible: true },
-      { id: 'f2', expr: 'x - 1', color: '#dc2626', visible: false },
-    ],
+    functions: [],
     xMin: -5,
     xMax: 5,
     yMin: -4,

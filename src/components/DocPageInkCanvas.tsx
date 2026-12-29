@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ClipboardPaste, Copy, Trash2, ZoomIn, ZoomOut } from 'lucide-react';
 import type { Stroke, StrokePoint, ToolType } from '../types/note';
 import { uid } from '../db/storage';
 import {
@@ -9,6 +10,7 @@ import {
   type LaserPoint,
 } from '../utils/strokeRenderer';
 import { extractPredictedPoints, InkStabilizer } from '../utils/inkEngine';
+import type { ClipboardData } from './WhiteboardCanvas';
 
 interface DocPageInkCanvasProps {
   pageNumber: number;
@@ -25,9 +27,43 @@ interface DocPageInkCanvasProps {
   size: number;
   palmRejection: boolean;
   pressureSensitivity: boolean;
+  clipboard?: ClipboardData | null;
+  onCopyToClipboard?: (data: ClipboardData) => void;
+  onNotify?: (msg: string) => void;
   onChangeStrokes: (pageNumber: number, strokes: Stroke[], commitHistory?: boolean) => void;
   onUndo: () => void;
   onRedo: () => void;
+}
+
+interface RectBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
+
+const QUICK_RECOLORS = ['#0f172a', '#2563eb', '#dc2626', '#16a34a', '#7c3aed', '#f59e0b'];
+
+function getStrokeBounds(stroke: Stroke): RectBox | null {
+  if (!stroke.points || stroke.points.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of stroke.points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const pad = Math.max(3, stroke.size * 0.6);
+  return { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
+}
+
+function rectsOverlap(a: RectBox, b: RectBox): boolean {
+  return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
 }
 
 export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
@@ -45,6 +81,9 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
   size,
   palmRejection,
   pressureSensitivity,
+  clipboard,
+  onCopyToClipboard,
+  onNotify,
   onChangeStrokes,
   onUndo,
   onRedo,
@@ -55,6 +94,10 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
 
   const strokesRef = useRef<Stroke[]>(strokes);
   strokesRef.current = strokes;
+
+  const [selectedStrokeIds, setSelectedStrokeIds] = useState<Set<string>>(new Set());
+  const marqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const pasteCountRef = useRef(0);
 
   const activeStrokeRef = useRef<Stroke | null>(null);
   const stabilizerRef = useRef<InkStabilizer | null>(null);
@@ -70,6 +113,32 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
   const laserStrokeIdRef = useRef(0);
   const laserRafRef = useRef<number | null>(null);
 
+  // Clear selection when leaving lasso tool or doc draw mode
+  useEffect(() => {
+    if (tool !== 'lasso' || !interactive) {
+      setSelectedStrokeIds((prev) => (prev.size > 0 ? new Set() : prev));
+    }
+  }, [interactive, tool]);
+
+  // Drop stale selected IDs if strokes were undone/cleared externally
+  useEffect(() => {
+    setSelectedStrokeIds((prev) => {
+      if (prev.size === 0) return prev;
+      const existing = new Set(strokes.map((s) => s.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (existing.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [strokes]);
+
+  useEffect(() => {
+    pasteCountRef.current = 0;
+  }, [clipboard]);
+
   const getBackingSize = useCallback(() => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.round(logicalWidth * renderScale * dpr));
@@ -77,7 +146,7 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
     return { w, h };
   }, [logicalHeight, logicalWidth, renderScale]);
 
-  // Render committed strokes whenever page is visible or strokes/scale change
+  // Render committed strokes whenever page is visible or strokes/selection/scale change
   useEffect(() => {
     const canvas = inkCanvasRef.current;
     if (!canvas) return;
@@ -95,9 +164,9 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
     ctx.setTransform(w / logicalWidth, 0, 0, h / logicalHeight, 0, 0);
     ctx.clearRect(0, 0, logicalWidth, logicalHeight);
     for (const s of strokes) {
-      renderStroke(ctx, s, false);
+      renderStroke(ctx, s, selectedStrokeIds.has(s.id));
     }
-  }, [getBackingSize, inView, logicalHeight, logicalWidth, strokes]);
+  }, [getBackingSize, inView, logicalHeight, logicalWidth, selectedStrokeIds, strokes]);
 
   const redrawLiveLayer = useCallback(() => {
     const canvas = liveCanvasRef.current;
@@ -125,10 +194,40 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
       renderStroke(ctx, displayStroke, false);
     }
 
+    // Draw Snipping-Tool dashed rectangular marquee selection
+    if (marqueeRef.current) {
+      const { x1, y1, x2, y2 } = marqueeRef.current;
+      const rx = Math.min(x1, x2);
+      const ry = Math.min(y1, y2);
+      const rw = Math.abs(x2 - x1);
+      const rh = Math.abs(y2 - y1);
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(37, 99, 235, 0.12)';
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeStyle = '#2563eb';
+      ctx.lineWidth = Math.max(1.2, 1.8 / Math.max(0.4, renderScale));
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(rx, ry, rw, rh);
+
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#2563eb';
+      const dot = Math.max(2, 2.6 / Math.max(0.4, renderScale));
+      for (const [cx, cy] of [
+        [rx, ry],
+        [rx + rw, ry],
+        [rx, ry + rh],
+        [rx + rw, ry + rh],
+      ]) {
+        ctx.fillRect(cx - dot, cy - dot, dot * 2, dot * 2);
+      }
+      ctx.restore();
+    }
+
     if (laserPointsRef.current.length > 0) {
       laserPointsRef.current = renderLaserTrail(ctx, laserPointsRef.current, performance.now());
     }
-  }, [getBackingSize, inView, logicalHeight, logicalWidth]);
+  }, [getBackingSize, inView, logicalHeight, logicalWidth, renderScale]);
 
   const scheduleLiveRedraw = useCallback(() => {
     if (liveRafRef.current !== null) return;
@@ -181,8 +280,228 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
     [logicalHeight, logicalWidth]
   );
 
+  // Bounding box of selected strokes in logical coordinates
+  const selectedBounds = useMemo<RectBox | null>(() => {
+    if (selectedStrokeIds.size === 0) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of strokes) {
+      if (!selectedStrokeIds.has(s.id)) continue;
+      const b = getStrokeBounds(s);
+      if (!b) continue;
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    if (!Number.isFinite(minX)) return null;
+    return { minX: minX - 5, minY: minY - 5, maxX: maxX + 5, maxY: maxY + 5 };
+  }, [selectedStrokeIds, strokes]);
+
+  const deleteSelected = useCallback(() => {
+    if (selectedStrokeIds.size === 0) return;
+    const next = strokesRef.current.filter((s) => !selectedStrokeIds.has(s.id));
+    setSelectedStrokeIds(new Set());
+    onChangeStrokes(pageNumber, next, true);
+  }, [onChangeStrokes, pageNumber, selectedStrokeIds]);
+
+  const copySelected = useCallback(() => {
+    if (selectedStrokeIds.size === 0 || !onCopyToClipboard) return false;
+    const copied = strokesRef.current
+      .filter((s) => selectedStrokeIds.has(s.id))
+      .map((s) => JSON.parse(JSON.stringify(s)) as Stroke);
+    if (copied.length === 0) return false;
+    onCopyToClipboard({ strokes: copied, objects: [] });
+    return true;
+  }, [onCopyToClipboard, selectedStrokeIds]);
+
+  const pasteClipboardStrokes = useCallback(() => {
+    if (!clipboard || clipboard.strokes.length === 0) return false;
+    pasteCountRef.current += 1;
+    const offset = 16 * (((pasteCountRef.current - 1) % 6) + 1);
+    const newIds = new Set<string>();
+    const pasted: Stroke[] = clipboard.strokes.map((s) => {
+      const nid = uid('dst');
+      newIds.add(nid);
+      return {
+        ...JSON.parse(JSON.stringify(s)),
+        id: nid,
+        points: s.points.map((p) => ({ ...p, x: p.x + offset, y: p.y + offset })),
+      };
+    });
+    onChangeStrokes(pageNumber, [...strokesRef.current, ...pasted], true);
+    setSelectedStrokeIds(newIds);
+    onNotify?.('Đã dán nét viết lên trang tài liệu!');
+    return true;
+  }, [clipboard, onChangeStrokes, onNotify, pageNumber]);
+
+  const scaleSelectionBy = useCallback(
+    (factor: number) => {
+      if (!selectedBounds) return;
+      const cx = (selectedBounds.minX + selectedBounds.maxX) / 2;
+      const cy = (selectedBounds.minY + selectedBounds.maxY) / 2;
+      const next = strokesRef.current.map((s) => {
+        if (!selectedStrokeIds.has(s.id)) return s;
+        return {
+          ...s,
+          size: Math.max(0.8, Math.min(36, Number((s.size * factor).toFixed(2)))),
+          points: s.points.map((p) => ({
+            ...p,
+            x: cx + (p.x - cx) * factor,
+            y: cy + (p.y - cy) * factor,
+          })),
+        };
+      });
+      onChangeStrokes(pageNumber, next, true);
+    },
+    [onChangeStrokes, pageNumber, selectedBounds, selectedStrokeIds]
+  );
+
+  const recolorSelected = useCallback(
+    (newColor: string) => {
+      const next = strokesRef.current.map((s) =>
+        selectedStrokeIds.has(s.id) ? { ...s, color: newColor } : s
+      );
+      onChangeStrokes(pageNumber, next, true);
+    },
+    [onChangeStrokes, pageNumber, selectedStrokeIds]
+  );
+
+  // Keyboard shortcuts when strokes on this PDF/Word page are selected (Delete, Backspace, Ctrl+C, Esc)
+  useEffect(() => {
+    if (selectedStrokeIds.size === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        copySelected();
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setSelectedStrokeIds(new Set());
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        deleteSelected();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [copySelected, deleteSelected, selectedStrokeIds.size]);
+
+  // Drag to move selected strokes smoothly
+  const startSelectionMove = (e: React.PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const el = hostRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const unitX = logicalWidth / Math.max(1, rect.width);
+    const unitY = logicalHeight / Math.max(1, rect.height);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origStrokes = strokesRef.current;
+    let latestStrokes = origStrokes;
+    let moved = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startX) * unitX;
+      const dy = (ev.clientY - startY) * unitY;
+      if (Math.abs(dx) < 0.3 && Math.abs(dy) < 0.3) return;
+      moved = true;
+      latestStrokes = origStrokes.map((s) =>
+        selectedStrokeIds.has(s.id)
+          ? { ...s, points: s.points.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy })) }
+          : s
+      );
+      onChangeStrokes(pageNumber, latestStrokes, false);
+    };
+
+    const onUp = () => {
+      if (moved) {
+        onChangeStrokes(pageNumber, latestStrokes, true);
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  // Drag 4 corners to resize selected strokes
+  const startSelectionResize = (e: React.PointerEvent, corner: ResizeCorner) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const el = hostRef.current;
+    if (!el || !selectedBounds) return;
+    const rect = el.getBoundingClientRect();
+    const unitX = logicalWidth / Math.max(1, rect.width);
+    const unitY = logicalHeight / Math.max(1, rect.height);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origBox = { ...selectedBounds };
+    const origW = Math.max(16, origBox.maxX - origBox.minX);
+    const origH = Math.max(16, origBox.maxY - origBox.minY);
+    const anchorX = corner === 'nw' || corner === 'sw' ? origBox.maxX : origBox.minX;
+    const anchorY = corner === 'nw' || corner === 'ne' ? origBox.maxY : origBox.minY;
+
+    const origStrokes = strokesRef.current;
+    let latestStrokes = origStrokes;
+    let changed = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startX) * unitX;
+      const dy = (ev.clientY - startY) * unitY;
+      const signX = corner === 'ne' || corner === 'se' ? 1 : -1;
+      const signY = corner === 'sw' || corner === 'se' ? 1 : -1;
+      let sx = Math.max(0.15, (origW + signX * dx) / origW);
+      let sy = Math.max(0.15, (origH + signY * dy) / origH);
+      if (ev.shiftKey) {
+        const uniform = Math.max(0.15, (sx + sy) / 2);
+        sx = uniform;
+        sy = uniform;
+      }
+      const sizeScale = Math.sqrt(sx * sy);
+      changed = true;
+
+      latestStrokes = origStrokes.map((s) => {
+        if (!selectedStrokeIds.has(s.id)) return s;
+        return {
+          ...s,
+          size: Math.max(0.8, Math.min(36, Number((s.size * sizeScale).toFixed(2)))),
+          points: s.points.map((p) => ({
+            ...p,
+            x: anchorX + (p.x - anchorX) * sx,
+            y: anchorY + (p.y - anchorY) * sy,
+          })),
+        };
+      });
+      onChangeStrokes(pageNumber, latestStrokes, false);
+    };
+
+    const onUp = () => {
+      if (changed) {
+        onChangeStrokes(pageNumber, latestStrokes, true);
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   const handlePointerDown = (e: React.PointerEvent) => {
     if (!interactive) return;
+    if ((e.target as HTMLElement).closest('[data-doc-sel-control="true"]')) return;
 
     // Palm rejection: allow finger touch to scroll natively while stylus draws
     if (palmRejection && e.pointerType === 'touch') {
@@ -195,6 +514,7 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
         activeStrokeRef.current = null;
         stabilizerRef.current = null;
         predictedPtsRef.current = [];
+        marqueeRef.current = null;
         activePointerIdRef.current = null;
         redrawLiveLayer();
         multiTouchStartRef.current = {
@@ -212,6 +532,14 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
     const pt = clientToLogical(e.clientX, e.clientY);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     activePointerIdRef.current = e.pointerId;
+
+    // Rectangular Marquee Selection (Snipping Tool style — same as Whiteboard!)
+    if (tool === 'lasso') {
+      setSelectedStrokeIds(new Set());
+      marqueeRef.current = { x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y };
+      redrawLiveLayer();
+      return;
+    }
 
     if (tool === 'laser') {
       laserStrokeIdRef.current += 1;
@@ -297,6 +625,15 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
     e.stopPropagation();
 
     const rawPt = clientToLogical(e.clientX, e.clientY);
+
+    if (tool === 'lasso') {
+      if (marqueeRef.current) {
+        marqueeRef.current.x2 = rawPt.x;
+        marqueeRef.current.y2 = rawPt.y;
+        redrawLiveLayer();
+      }
+      return;
+    }
 
     if (tool === 'laser') {
       laserPointsRef.current.push({
@@ -399,6 +736,43 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
     if (activePointerIdRef.current !== e.pointerId) return;
     activePointerIdRef.current = null;
 
+    if (tool === 'lasso') {
+      const m = marqueeRef.current;
+      marqueeRef.current = null;
+      redrawLiveLayer();
+      if (!m) return;
+
+      const w = Math.abs(m.x2 - m.x1);
+      const h = Math.abs(m.y2 - m.y1);
+      const hitIds = new Set<string>();
+
+      if (w < 5 && h < 5) {
+        // Single click: select topmost stroke under pointer
+        for (let i = strokesRef.current.length - 1; i >= 0; i--) {
+          if (hitTestStroke(strokesRef.current[i], m.x1, m.y1, 10)) {
+            hitIds.add(strokesRef.current[i].id);
+            break;
+          }
+        }
+      } else {
+        const selRect: RectBox = {
+          minX: Math.min(m.x1, m.x2),
+          minY: Math.min(m.y1, m.y2),
+          maxX: Math.max(m.x1, m.x2),
+          maxY: Math.max(m.y1, m.y2),
+        };
+        for (const s of strokesRef.current) {
+          const sb = getStrokeBounds(s);
+          if (sb && rectsOverlap(selRect, sb)) {
+            hitIds.add(s.id);
+          }
+        }
+      }
+
+      setSelectedStrokeIds(hitIds);
+      return;
+    }
+
     if (tool === 'eraser-stroke' || tool === 'eraser-area') {
       if (erasedAnyRef.current) {
         onChangeStrokes(pageNumber, strokesRef.current, true);
@@ -440,6 +814,19 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
     ? 'cursor-eraser'
     : 'cursor-pen';
 
+  const scaleX = cssWidth / Math.max(1, logicalWidth);
+  const scaleY = cssHeight / Math.max(1, logicalHeight);
+  const cssBox = selectedBounds
+    ? {
+        left: selectedBounds.minX * scaleX,
+        top: selectedBounds.minY * scaleY,
+        width: Math.max(20, (selectedBounds.maxX - selectedBounds.minX) * scaleX),
+        height: Math.max(20, (selectedBounds.maxY - selectedBounds.minY) * scaleY),
+      }
+    : null;
+  const toolbarBelow = cssBox ? cssBox.top < 46 : false;
+  const hasStrokeClipboard = Boolean(clipboard && clipboard.strokes.length > 0);
+
   return (
     <div
       ref={hostRef}
@@ -462,6 +849,82 @@ export const DocPageInkCanvas: React.FC<DocPageInkCanvasProps> = ({
         className="doc-ink-canvas"
         style={{ width: cssWidth, height: cssHeight }}
       />
+
+      {/* Dashed Rectangular Selection Box + Action Toolbar (same UX as Whiteboard!) */}
+      {cssBox && (
+        <div
+          data-doc-sel-control="true"
+          className="lasso-selection-box doc-selection-box"
+          style={{
+            left: cssBox.left,
+            top: cssBox.top,
+            width: cssBox.width,
+            height: cssBox.height,
+          }}
+          onPointerDown={startSelectionMove}
+        >
+          {(['nw', 'ne', 'sw', 'se'] as ResizeCorner[]).map((corner) => (
+            <div
+              key={corner}
+              data-doc-sel-control="true"
+              className={`selection-handle ${corner}`}
+              title="Kéo góc để phóng to / thu nhỏ (giữ Shift để giữ tỉ lệ)"
+              onPointerDown={(e) => startSelectionResize(e, corner)}
+            />
+          ))}
+
+          <div
+            data-doc-sel-control="true"
+            className={`lasso-toolbar doc-lasso-toolbar ${toolbarBelow ? 'below' : ''}`}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            {onCopyToClipboard && (
+              <button type="button" onClick={() => copySelected()} title="Sao chép (Ctrl+C)">
+                <Copy size={13} />
+                <span>Copy</span>
+              </button>
+            )}
+            {hasStrokeClipboard && (
+              <button type="button" onClick={() => pasteClipboardStrokes()} title="Dán">
+                <ClipboardPaste size={13} />
+                <span>Paste</span>
+              </button>
+            )}
+            <div className="lasso-toolbar-divider" />
+            <button type="button" onClick={() => scaleSelectionBy(1.15)} title="Phóng to (+15%)">
+              <ZoomIn size={13} />
+            </button>
+            <button type="button" onClick={() => scaleSelectionBy(0.87)} title="Thu nhỏ (-15%)">
+              <ZoomOut size={13} />
+            </button>
+            <div className="lasso-toolbar-divider" />
+            {QUICK_RECOLORS.map((c) => (
+              <button
+                key={c}
+                type="button"
+                className="lasso-color-dot"
+                style={{ background: c }}
+                title="Đổi màu nét chọn"
+                onClick={() => recolorSelected(c)}
+              />
+            ))}
+            <div className="lasso-toolbar-divider" />
+            <button type="button" className="danger" onClick={deleteSelected} title="Xóa nhanh (Delete)">
+              <Trash2 size={13} />
+              <span>Xóa</span>
+            </button>
+            <button
+              type="button"
+              className="done-btn"
+              onClick={() => setSelectedStrokeIds(new Set())}
+              title="Bỏ chọn (Esc)"
+            >
+              <Check size={13} />
+              <span>Xong</span>
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

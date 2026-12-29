@@ -102,10 +102,10 @@ export function renderPaperTemplate(
     case 'grid-5mm': {
       const step = 36;
       for (let x = step; x < width; x += step) {
-        line(x, 0, x, height, '#e2e8f0', 1);
+        line(x, 0, x, height, '#bfcfe2', 1.3);
       }
       for (let y = step; y < height; y += step) {
-        line(0, y, width, y, '#e2e8f0', 1);
+        line(0, y, width, y, '#bfcfe2', 1.3);
       }
       break;
     }
@@ -113,10 +113,10 @@ export function renderPaperTemplate(
     case 'grid-large': {
       const step = 64;
       for (let x = step; x < width; x += step) {
-        line(x, 0, x, height, '#cbd5e1', 1.1);
+        line(x, 0, x, height, '#b6c6da', 1.35);
       }
       for (let y = step; y < height; y += step) {
-        line(0, y, width, y, '#cbd5e1', 1.1);
+        line(0, y, width, y, '#b6c6da', 1.35);
       }
       break;
     }
@@ -206,20 +206,18 @@ export function renderPaperTemplate(
       const step = 48;
       const dx = step * Math.cos(Math.PI / 6);
       const dy = step * Math.sin(Math.PI / 6);
-      ctx.strokeStyle = '#dbeafe';
-      ctx.lineWidth = 1;
       // Vertical lines
       for (let x = 0; x <= width; x += dx) {
-        line(x, 0, x, height, '#e2e8f0', 0.9);
+        line(x, 0, x, height, '#cbd5e1', 1.15);
       }
       // +30 deg & -30 deg diagonals
       const diagCount = Math.ceil((width + height) / step) + 4;
       for (let k = -diagCount; k <= diagCount; k++) {
         const y0 = k * step;
         // down-right
-        line(0, y0, width, y0 + width * (dy / dx), '#e2e8f0', 0.9);
+        line(0, y0, width, y0 + width * (dy / dx), '#cbd5e1', 1.15);
         // up-right
-        line(0, y0, width, y0 - width * (dy / dx), '#e2e8f0', 0.9);
+        line(0, y0, width, y0 - width * (dy / dx), '#cbd5e1', 1.15);
       }
       break;
     }

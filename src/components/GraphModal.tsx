@@ -14,10 +14,11 @@ interface GraphModalProps {
 const GRAPH_COLORS = ['#2563eb', '#dc2626', '#16a34a', '#7c3aed', '#d97706', '#0891b2'];
 
 const QUICK_FUNCTIONS = [
+  { label: 'Bậc nhất (ax + b)', expr: '2x - 1' },
+  { label: 'Parabol (Bậc 2)', expr: 'x^2 - 2x - 1' },
   { label: 'Bậc 3', expr: 'x^3 - 3x + 1' },
   { label: 'Trùng phương', expr: 'x^4 - 2x^2' },
   { label: 'Phân thức (TCĐ/TCN)', expr: '(2x - 1)/(x - 1)' },
-  { label: 'Parabol', expr: 'x^2 - 2x - 1' },
   { label: 'Lượng giác', expr: '2*sin(x)' },
   { label: 'Hàm mũ / Log', expr: 'ln(x + 2)' },
 ];
@@ -31,6 +32,7 @@ export const GraphModal: React.FC<GraphModalProps> = ({
   const [data, setData] = useState<GraphData>(
     () => initialData ?? { ...createDefaultGraphData(), darkBg: darkMode }
   );
+  const [selectedPresetIdx, setSelectedPresetIdx] = useState<number | null>(null);
   const [integralResult, setIntegralResult] = useState<number | undefined>(undefined);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -49,13 +51,14 @@ export const GraphModal: React.FC<GraphModalProps> = ({
   }, [data]);
 
   const addFunction = () => {
+    const presetExpr = selectedPresetIdx !== null ? QUICK_FUNCTIONS[selectedPresetIdx].expr : '';
     setData((prev) => ({
       ...prev,
       functions: [
         ...prev.functions,
         {
           id: uid('fn'),
-          expr: 'sin(x)',
+          expr: presetExpr,
           color: GRAPH_COLORS[prev.functions.length % GRAPH_COLORS.length],
           visible: true,
         },
@@ -127,57 +130,64 @@ export const GraphModal: React.FC<GraphModalProps> = ({
             <div className="control-section">
               <div className="section-row-head">
                 <h4>Danh sách hàm số</h4>
-                <button type="button" className="btn-xs" onClick={addFunction}>
+                <button type="button" className="btn-xs active" onClick={addFunction}>
                   <Plus size={13} /> Thêm hàm
                 </button>
               </div>
               <div className="fn-list">
-                {data.functions.map((f, idx) => (
-                  <div key={f.id} className="fn-row">
-                    <input
-                      type="checkbox"
-                      checked={f.visible}
-                      onChange={(e) =>
-                        setData((p) => ({
-                          ...p,
-                          functions: p.functions.map((it) =>
-                            it.id === f.id ? { ...it, visible: e.target.checked } : it
-                          ),
-                        }))
-                      }
-                    />
-                    <input
-                      type="color"
-                      className="color-chip-input"
-                      value={f.color}
-                      onChange={(e) =>
-                        setData((p) => ({
-                          ...p,
-                          functions: p.functions.map((it) =>
-                            it.id === f.id ? { ...it, color: e.target.value } : it
-                          ),
-                        }))
-                      }
-                    />
-                    <span className="fn-prefix">y =</span>
-                    <input
-                      type="text"
-                      className="fn-input"
-                      value={f.expr}
-                      placeholder="VD: x^3 - 3x + 1"
-                      onChange={(e) =>
-                        setData((p) => ({
-                          ...p,
-                          functions: p.functions.map((it) =>
-                            it.id === f.id ? { ...it, expr: e.target.value } : it
-                          ),
-                        }))
-                      }
-                    />
-                    {data.functions.length > 1 && (
+                {data.functions.length === 0 ? (
+                  <p className="muted-hint" style={{ margin: '4px 0 8px' }}>
+                    Danh sách đang trống. Chọn mẫu bên dưới rồi bấm <strong>+ Thêm hàm</strong> (hoặc bấm{' '}
+                    <strong>+ Thêm hàm</strong> để tự nhập).
+                  </p>
+                ) : (
+                  data.functions.map((f, idx) => (
+                    <div key={f.id} className="fn-row">
+                      <input
+                        type="checkbox"
+                        checked={f.visible}
+                        onChange={(e) =>
+                          setData((p) => ({
+                            ...p,
+                            functions: p.functions.map((it) =>
+                              it.id === f.id ? { ...it, visible: e.target.checked } : it
+                            ),
+                          }))
+                        }
+                      />
+                      <input
+                        type="color"
+                        className="color-chip-input"
+                        value={f.color}
+                        onChange={(e) =>
+                          setData((p) => ({
+                            ...p,
+                            functions: p.functions.map((it) =>
+                              it.id === f.id ? { ...it, color: e.target.value } : it
+                            ),
+                          }))
+                        }
+                      />
+                      <span className="fn-prefix">y =</span>
+                      <input
+                        type="text"
+                        className="fn-input"
+                        autoFocus={!f.expr}
+                        value={f.expr}
+                        placeholder="VD: 2x - 1, x^2 - 2x..."
+                        onChange={(e) =>
+                          setData((p) => ({
+                            ...p,
+                            functions: p.functions.map((it) =>
+                              it.id === f.id ? { ...it, expr: e.target.value } : it
+                            ),
+                          }))
+                        }
+                      />
                       <button
                         type="button"
                         className="icon-btn-sm danger"
+                        title="Xóa hàm này"
                         onClick={() =>
                           setData((p) => ({
                             ...p,
@@ -187,24 +197,18 @@ export const GraphModal: React.FC<GraphModalProps> = ({
                       >
                         <Trash2 size={14} />
                       </button>
-                    )}
-                  </div>
-                ))}
+                    </div>
+                  ))
+                )}
               </div>
               <div className="quick-fn-chips">
-                {QUICK_FUNCTIONS.map((q) => (
+                {QUICK_FUNCTIONS.map((q, idx) => (
                   <button
                     key={q.label}
                     type="button"
-                    className="preset-chip"
-                    onClick={() =>
-                      setData((p) => ({
-                        ...p,
-                        functions: p.functions.map((it, i) =>
-                          i === 0 ? { ...it, expr: q.expr, visible: true } : it
-                        ),
-                      }))
-                    }
+                    className={`preset-chip ${selectedPresetIdx === idx ? 'active' : ''}`}
+                    onClick={() => setSelectedPresetIdx((cur) => (cur === idx ? null : idx))}
+                    title={`Chọn mẫu ${q.label} (y = ${q.expr}), sau đó bấm "+ Thêm hàm"`}
                   >
                     {q.label}
                   </button>

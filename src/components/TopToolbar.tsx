@@ -23,7 +23,6 @@ import {
   Redo2,
   Ruler,
   Shapes,
-  Sparkles,
   Square,
   Sun,
   Table2,
@@ -380,12 +379,12 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         <div className="tb-popover-wrap">
           <button
             type="button"
-            className={`tb-btn-labeled primary ${mathMenu ? 'active' : ''}`}
+            className={`tb-btn-labeled ${mathMenu ? 'active' : ''}`}
             onClick={() => {
               setMathMenu((v) => !v);
               setShapesMenu(false);
             }}
-            title="Công cụ Toán & STEM (3D, Oxyz, Đồ thị, Bảng biến thiên, Casio)"
+            title="Công cụ Toán & STEM (3D, Oxyz, Đồ thị, Bảng biến thiên)"
           >
             <Box size={16} />
             <span>Toán & 3D</span>
@@ -395,10 +394,6 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <button type="button" className="dropdown-item" onClick={() => onOpen3D('studio')}>
                 <Box size={16} />
                 <span>Hình học không gian 3D & Oxyz</span>
-              </button>
-              <button type="button" className="dropdown-item" onClick={() => onOpen3D('prompt')}>
-                <Sparkles size={16} />
-                <span>Đọc đề bài → Tự dựng hình (Offline)</span>
               </button>
               <button type="button" className="dropdown-item" onClick={onOpenGraph}>
                 <LineChart size={16} />
