@@ -61,9 +61,25 @@ function renderKatexSafe(tex: string): string {
 }
 
 export const ScientificCalc: React.FC<ScientificCalcProps> = ({ onClose }) => {
-  const [pos, setPos] = useState({ x: Math.max(20, window.innerWidth - 390), y: 66 });
+  const [pos, setPos] = useState({
+    x: Math.max(8, Math.min(window.innerWidth - 376, window.innerWidth - 390)),
+    y: 62,
+  });
   const [minimized, setMinimized] = useState(false);
   const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
+
+  // Keep calculator inside viewport whenever window is resized
+  useEffect(() => {
+    const clampToViewport = () => {
+      const approxW = minimized ? 210 : Math.min(372, window.innerWidth - 16);
+      setPos((p) => ({
+        x: Math.max(8, Math.min(window.innerWidth - approxW - 8, p.x)),
+        y: Math.max(46, Math.min(window.innerHeight - 72, p.y)),
+      }));
+    };
+    window.addEventListener('resize', clampToViewport);
+    return () => window.removeEventListener('resize', clampToViewport);
+  }, [minimized]);
 
   // fx-580VN X Core State
   const [mode, setMode] = useState<FxMode>('calc');

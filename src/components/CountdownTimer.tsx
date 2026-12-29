@@ -61,11 +61,24 @@ function formatCountdown(totalSec: number): string {
 
 export const CountdownTimer: React.FC<CountdownTimerProps> = ({ onClose }) => {
   const [pos, setPos] = useState({
-    x: Math.max(16, Math.min(window.innerWidth - 336, Math.round(window.innerWidth / 2 - 155))),
-    y: 66,
+    x: Math.max(8, Math.min(window.innerWidth - 328, Math.round(window.innerWidth / 2 - 155))),
+    y: 62,
   });
   const [minimized, setMinimized] = useState(false);
   const dragRef = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
+
+  // Keep timer inside viewport whenever window is resized
+  useEffect(() => {
+    const clampToViewport = () => {
+      const approxW = minimized ? 165 : Math.min(312, window.innerWidth - 16);
+      setPos((p) => ({
+        x: Math.max(8, Math.min(window.innerWidth - approxW - 8, p.x)),
+        y: Math.max(46, Math.min(window.innerHeight - 64, p.y)),
+      }));
+    };
+    window.addEventListener('resize', clampToViewport);
+    return () => window.removeEventListener('resize', clampToViewport);
+  }, [minimized]);
 
   // Configured time inputs (default 15 minutes)
   const [hoursInput, setHoursInput] = useState('0');

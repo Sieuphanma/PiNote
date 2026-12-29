@@ -357,16 +357,43 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
       pasteCountRef.current = 0;
     }, [clipboard]);
 
-    // Track container height for virtualization & scroll bounds
+    const userManualZoomRef = useRef(false);
+    const lastContainerWRef = useRef(0);
+    const pageWidthRef = useRef(page.width);
+    pageWidthRef.current = page.width;
+
+    // Track container size for virtualization, scroll bounds & responsive auto-fit on resize
     useEffect(() => {
       const el = containerRef.current;
       if (!el) return;
-      const updateSize = () => setContainerHeight(el.clientHeight || 800);
+      const updateSize = () => {
+        const w = el.clientWidth;
+        const h = el.clientHeight || 800;
+        setContainerHeight(h);
+        if (w > 60 && lastContainerWRef.current > 0 && Math.abs(w - lastContainerWRef.current) > 16) {
+          const pw = pageWidthRef.current;
+          const pad = w < 640 ? 20 : 48;
+          const availW = Math.max(200, w - pad);
+          const oldZ = zoomRef.current;
+          const anchorWorldY = -panRef.current.y / Math.max(0.1, oldZ);
+          if (!userManualZoomRef.current) {
+            const nextZ = Math.max(0.25, Math.min(1.4, Number((availW / pw).toFixed(3))));
+            setZoom(nextZ);
+            onZoomChange?.(nextZ);
+            const nextX = Math.max(10, (w - pw * nextZ) / 2);
+            const nextY = Math.min(28, -anchorWorldY * nextZ);
+            setPan({ x: nextX, y: nextY });
+          } else if (pw * oldZ < w) {
+            setPan((prev) => ({ x: Math.max(10, (w - pw * oldZ) / 2), y: prev.y }));
+          }
+        }
+        if (w > 60) lastContainerWRef.current = w;
+      };
       updateSize();
       const ro = new ResizeObserver(updateSize);
       ro.observe(el);
       return () => ro.disconnect();
-    }, []);
+    }, [onZoomChange]);
 
     // Multi-touch gesture tracking (2-finger Undo, 3-finger Redo, Pinch Zoom)
     const touchMapRef = useRef<Map<number, { x: number; y: number }>>(new Map());
@@ -482,12 +509,15 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
     const fitWidth = useCallback(() => {
       const el = containerRef.current;
       if (!el) return;
-      const availW = el.clientWidth - 48;
-      const nextZ = Math.max(0.3, Math.min(1.4, availW / page.width));
+      userManualZoomRef.current = false;
+      const pad = el.clientWidth < 640 ? 20 : 48;
+      const availW = Math.max(200, el.clientWidth - pad);
+      const nextZ = Math.max(0.25, Math.min(1.4, availW / page.width));
       updateZoom(nextZ);
-      const offsetX = Math.max(16, (el.clientWidth - page.width * nextZ) / 2);
+      const offsetX = Math.max(10, (el.clientWidth - page.width * nextZ) / 2);
       const targetY = 24 - activeTop * nextZ;
       setPan({ x: offsetX, y: targetY });
+      lastContainerWRef.current = el.clientWidth;
     }, [activeTop, page.width, updateZoom]);
 
     // Scroll cleanly to a specific page ONLY on explicit navigation (<, >, typed page + Enter, sidebar click, + Trang mới)
@@ -598,8 +628,14 @@ export const WhiteboardCanvas = React.forwardRef<WhiteboardHandle, WhiteboardCan
           if (liveCanvasRef.current) ctx.drawImage(liveCanvasRef.current, 0, 0, page.width, page.height);
           return out;
         },
-        zoomIn: () => updateZoom(zoom * 1.18),
-        zoomOut: () => updateZoom(zoom / 1.18),
+        zoomIn: () => {
+          userManualZoomRef.current = true;
+          updateZoom(zoom * 1.18);
+        },
+        zoomOut: () => {
+          userManualZoomRef.current = true;
+          updateZoom(zoom / 1.18);
+        },
         resetView: () => fitWidth(),
         fitWidth,
         pasteFromClipboard: () => {

@@ -42,6 +42,7 @@ body,
   padding: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   background: var(--bg-app);
@@ -3450,19 +3451,200 @@ button {
   pointer-events: none;
 }
 
-/* Responsive Adjustments */
-@media (max-width: 900px) {
-  .modal-body-grid {
-    grid-template-columns: 1fr;
+/* Responsive Adjustments — Adaptive across 4K, Full HD, 13"-14" Laptops (125%-150% DPI), Tablets & Half-Screen */
+.sidebar-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.34);
+  z-index: 24;
+  backdrop-filter: blur(1px);
+}
+
+.fx580-shell,
+.floating-timer,
+.floating-recorder {
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 60px);
+}
+
+.floating-timer,
+.floating-recorder {
+  overflow-y: auto;
+}
+
+.modal-panel,
+.modal-wide {
+  max-width: calc(100vw - 20px);
+  max-height: calc(100dvh - 20px);
+}
+
+/* 13"-14" Laptops & Windows 125%-150% Display Scaling (<= 1380px) */
+@media (max-width: 1380px) {
+  .top-toolbar {
+    gap: 5px;
+    padding: 5px 8px;
   }
+  .tb-group {
+    gap: 3px;
+  }
+  .tb-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+  }
+  .tb-btn-labeled {
+    height: 30px;
+    padding: 0 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+  .tb-ink-props {
+    padding: 2px 6px;
+    gap: 6px;
+  }
+  .ink-dot {
+    width: 18px;
+    height: 18px;
+  }
+  .ink-custom {
+    width: 20px;
+    height: 20px;
+  }
+  .size-control input[type='range'] {
+    width: 52px;
+  }
+  .tb-zoom-pill {
+    height: 30px;
+  }
+  .tb-zoom-pill .zoom-val {
+    min-width: 38px;
+    font-size: 11.5px;
+  }
+  .sidebar-drawer {
+    width: 248px;
+  }
+}
+
+/* Compact Laptops / Tablets / Half-Screen Teaching (<= 1080px) */
+@media (max-width: 1080px) {
   .sidebar-drawer {
     position: absolute;
     top: 0;
     left: 0;
     bottom: 0;
+    width: min(268px, 82vw);
     box-shadow: var(--shadow-lg);
+    z-index: 30;
+  }
+  .top-toolbar {
+    justify-content: flex-start;
+    row-gap: 4px;
+  }
+  .pdf-subbar {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+  .nb-badge {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+/* Modals stack cleanly to 1 column below 920px */
+@media (max-width: 920px) {
+  .modal-body-grid {
+    grid-template-columns: 1fr;
   }
   .shortcut-hint {
     display: none;
+  }
+  .bottom-right {
+    display: none;
+  }
+}
+
+/* Narrow Window / Portrait Tablet / Mobile (<= 767px) */
+@media (max-width: 767px) {
+  .workspace-main {
+    flex-direction: column;
+  }
+  .pdf-pane-wrapper {
+    width: 100% !important;
+    min-width: 0;
+    min-height: 150px;
+    max-height: 75%;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+  }
+  .split-divider {
+    width: 100%;
+    height: 7px;
+    cursor: row-resize;
+  }
+  .tb-btn-labeled span {
+    display: none;
+  }
+  .tb-btn-labeled {
+    padding: 0 7px;
+  }
+  .tb-ink-props {
+    gap: 5px;
+  }
+  .ink-swatches {
+    gap: 4px;
+  }
+  .size-control input[type='range'] {
+    width: 44px;
+  }
+  .bottom-bar {
+    padding: 0 8px;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+  .nb-badge {
+    display: none;
+  }
+  .tpl-badge {
+    max-width: 125px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .page-pager {
+    gap: 4px;
+    margin-left: auto;
+  }
+  .fx580-shell {
+    width: min(344px, calc(100vw - 16px));
+  }
+  .floating-timer {
+    width: min(312px, calc(100vw - 16px));
+  }
+}
+
+/* Short Laptop Screens (<= 760px tall, e.g. 1366x768 or 150% DPI scale) */
+@media (max-height: 760px) {
+  .fx580-shell {
+    padding: 7px 10px 9px;
+  }
+  .fx-lcd {
+    padding: 6px 8px;
+  }
+  .vp-root-stage {
+    min-height: 36px;
+    font-size: 14.5px;
+  }
+  .fx-key {
+    height: 25px;
+    font-size: 11px;
+  }
+  .fx-num-key {
+    height: 30px;
+    font-size: 13.5px;
+  }
+  .timer-digits {
+    font-size: 32px;
   }
 }

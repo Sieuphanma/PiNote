@@ -9,6 +9,7 @@ import {
   Crop,
   FileText,
   FileUp,
+  Maximize2,
   PenTool,
   Trash2,
   X,
@@ -365,6 +366,40 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
     width: 0,
     height: 0,
   });
+  const autoFitRef = useRef(true);
+  const lastBodyWidthRef = useRef(0);
+
+  const computeFitScale = useCallback((naturalW: number) => {
+    const availW = (bodyScrollRef.current?.clientWidth || 520) - 34;
+    if (naturalW <= 0 || availW <= 80) return 0.9;
+    return Math.max(0.35, Math.min(2.0, Number((availW / naturalW).toFixed(2))));
+  }, []);
+
+  const fitDocToWidth = useCallback(() => {
+    autoFitRef.current = true;
+    const natW = isDocx ? docxNaturalSize.width : basePdfPageSize.width;
+    if (natW > 0) {
+      setScale(computeFitScale(natW));
+    }
+  }, [basePdfPageSize.width, computeFitScale, docxNaturalSize.width, isDocx]);
+
+  // Responsive ResizeObserver: keep PDF/Word fitted smoothly when window or split-divider resizes
+  useEffect(() => {
+    const scroller = bodyScrollRef.current;
+    if (!scroller || !pdfBuffer) return;
+    const ro = new ResizeObserver(() => {
+      const w = scroller.clientWidth;
+      if (w <= 80 || Math.abs(w - lastBodyWidthRef.current) < 16) return;
+      lastBodyWidthRef.current = w;
+      if (!autoFitRef.current) return;
+      const natW = isDocx ? docxNaturalSize.width : basePdfPageSize.width;
+      if (natW > 0) {
+        setScale(computeFitScale(natW));
+      }
+    });
+    ro.observe(scroller);
+    return () => ro.disconnect();
+  }, [basePdfPageSize.width, computeFitScale, docxNaturalSize.width, isDocx, pdfBuffer]);
 
   // Word crop rectangle in CSS coordinates relative to docxHostRef
   const [docxCropRect, setDocxCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -469,10 +504,12 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
           doc.destroy();
           return;
         }
-        // Probe page 1 dimensions for accurate continuous scroll placeholders
+        // Probe page 1 dimensions for accurate continuous scroll placeholders & auto-fit scale
+        let firstWidth = 595;
         try {
           const firstPage = await doc.getPage(1);
           const vp = firstPage.getViewport({ scale: 1 });
+          firstWidth = vp.width;
           if (!cancelled) {
             setBasePdfPageSize({ width: vp.width, height: vp.height });
           }
@@ -483,6 +520,7 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
           doc.destroy();
           return;
         }
+        autoFitRef.current = true;
         setPdfDoc((prev) => {
           prev?.destroy();
           return doc;
@@ -490,7 +528,7 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
         setNumPages(doc.numPages);
         setPageNum(1);
         setPageInput('1');
-        setScale(1.05);
+        setScale(computeFitScale(firstWidth));
         setLoading(false);
         if (bodyScrollRef.current) {
           bodyScrollRef.current.scrollTop = 0;
@@ -541,11 +579,13 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
     renderEnhancedDocx(pdfBuffer, host)
       .then((stats) => {
         if (cancelled) return;
+        autoFitRef.current = true;
         setDocxStats(stats);
         setNumPages(stats.pageCount);
         setPageNum(1);
         setPageInput('1');
-        setScale(0.75);
+        const firstSecW = (host.querySelector('section.pinote-docx') as HTMLElement | null)?.offsetWidth || 794;
+        setScale(computeFitScale(firstSecW));
         setLoading(false);
         if (bodyScrollRef.current) {
           bodyScrollRef.current.scrollTop = 0;
@@ -917,7 +957,10 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
             <button
               type="button"
               className="icon-btn-sm"
-              onClick={() => setScale((s) => Math.max(0.4, Number((s - 0.12).toFixed(2))))}
+              onClick={() => {
+                autoFitRef.current = false;
+                setScale((s) => Math.max(0.35, Number((s - 0.12).toFixed(2))));
+              }}
               title="Thu nhỏ tài liệu"
             >
               <ZoomOut size={15} />
@@ -925,7 +968,18 @@ export const PdfSplitPane: React.FC<PdfSplitPaneProps> = ({
             <button
               type="button"
               className="icon-btn-sm"
-              onClick={() => setScale((s) => Math.min(2.2, Number((s + 0.12).toFixed(2))))}
+              onClick={fitDocToWidth}
+              title="Tự căn vừa chiều ngang khung"
+            >
+              <Maximize2 size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn-sm"
+              onClick={() => {
+                autoFitRef.current = false;
+                setScale((s) => Math.min(2.2, Number((s + 0.12).toFixed(2))));
+              }}
               title="Phóng to tài liệu"
             >
               <ZoomIn size={15} />

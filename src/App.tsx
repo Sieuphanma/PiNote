@@ -104,9 +104,20 @@ export default function App() {
   const [zoom, setZoom] = useState<number>(0.72);
 
   // Panels & Modals
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(window.innerWidth > 1080);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(window.innerWidth > 1180);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(window.innerWidth <= 767);
+  const [isOverlaySidebar, setIsOverlaySidebar] = useState<boolean>(window.innerWidth <= 1080);
   const [pdfOpen, setPdfOpen] = useState<boolean>(false);
   const [pdfSplitPct, setPdfSplitPct] = useState<number>(44);
+
+  useEffect(() => {
+    const onResize = () => {
+      setIsNarrowViewport(window.innerWidth <= 767);
+      setIsOverlaySidebar(window.innerWidth <= 1080);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [pdfBuffer, setPdfBuffer] = useState<ArrayBuffer | null>(null);
 
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
@@ -751,15 +762,19 @@ export default function App() {
     }
   };
 
-  // Split divider drag
+  // Split divider drag (supports horizontal on desktop & vertical on narrow stacked screens)
   const startSplitResize = (e: React.PointerEvent) => {
     e.preventDefault();
-    const startX = e.clientX;
+    const stacked = window.innerWidth <= 767;
+    const startCoord = stacked ? e.clientY : e.clientX;
     const startPct = pdfSplitPct;
-    const totalW = window.innerWidth - (sidebarOpen ? 268 : 0);
+    const totalSpan = stacked
+      ? Math.max(320, window.innerHeight - 90)
+      : Math.max(400, window.innerWidth - (sidebarOpen && !isOverlaySidebar ? 268 : 0));
     const onMove = (ev: PointerEvent) => {
-      const deltaPct = ((ev.clientX - startX) / Math.max(400, totalW)) * 100;
-      setPdfSplitPct(Math.max(24, Math.min(72, startPct + deltaPct)));
+      const currentCoord = stacked ? ev.clientY : ev.clientX;
+      const deltaPct = ((currentCoord - startCoord) / totalSpan) * 100;
+      setPdfSplitPct(Math.max(22, Math.min(76, startPct + deltaPct)));
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
@@ -862,6 +877,9 @@ export default function App() {
 
       {/* Main Workspace Area */}
       <div className="workspace-main">
+        {!presentationMode && sidebarOpen && isOverlaySidebar && (
+          <div className="sidebar-backdrop" onClick={() => setSidebarOpen(false)} />
+        )}
         {!presentationMode && (
           <Sidebar
             open={sidebarOpen}
@@ -892,7 +910,10 @@ export default function App() {
         {/* Split-Screen PDF Pane */}
         {pdfOpen && !presentationMode && (
           <>
-            <div className="pdf-pane-wrapper" style={{ width: `${pdfSplitPct}%` }}>
+            <div
+              className="pdf-pane-wrapper"
+              style={isNarrowViewport ? { height: `${pdfSplitPct}%`, width: '100%' } : { width: `${pdfSplitPct}%` }}
+            >
               <PdfSplitPane
                 pdfBuffer={pdfBuffer}
                 pdfName={activeNotebook.pdfFileName ?? ''}
